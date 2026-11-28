@@ -1306,3 +1306,34 @@ class TestEditorMaster:
         assert timings["words"][0] == {"word": "Stop", "start": 2.5, "end": 2.8}
         assert [w["word"] for w in timings["words"]] == ["Stop", "scrolling", "now", "Here", "is", "why"]
         assert rr.word_timings(_request(), None) is None
+
+
+class TestCropOnFaces:
+    """Stills are cropped to the reel's shape around their faces, so cover-fit doesn't cut people off."""
+
+    def _photo(self, tmp_path: Path, w: int, h: int) -> Path:
+        import cv2
+        import numpy as np
+        path = tmp_path / "p.png"
+        cv2.imwrite(str(path), np.random.default_rng(0).integers(0, 255, (h, w, 3), dtype=np.uint8))
+        return path
+
+    def test_a_wide_photo_is_cropped_around_the_face(self, tmp_path: Path, monkeypatch):
+        import cv2
+        from services.reel_render import faces
+        path = self._photo(tmp_path, 1600, 900)
+        before = cv2.imread(str(path))
+        monkeypatch.setattr(faces, "find_faces", lambda img: [(int(img.shape[1] * 0.85), 100, 40, 40)])
+        assert faces.crop_on_faces(path, 9 / 16)
+        after = cv2.imread(str(path))
+        assert after.shape[:2] == (900, 506)  # same height: a crop, never a scale
+        assert (after == before[:, 1600 - 506:]).all()  # face near the right edge: window pushed to the edge
+
+    def test_no_face_or_the_right_shape_leaves_the_file_alone(self, tmp_path: Path, monkeypatch):
+        from services.reel_render import faces
+        wide = self._photo(tmp_path, 1600, 900)
+        monkeypatch.setattr(faces, "find_faces", lambda img: [])
+        assert not faces.crop_on_faces(wide, 9 / 16)
+        tall = self._photo(tmp_path, 1080, 1920)
+        monkeypatch.setattr(faces, "find_faces", lambda img: [(10, 10, 40, 40)])
+        assert not faces.crop_on_faces(tall, 9 / 16)

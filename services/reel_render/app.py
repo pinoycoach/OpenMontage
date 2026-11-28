@@ -42,8 +42,9 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 try:  # imported as the package services.reel_render.app (tests, uvicorn from the repo root)
-    from . import finishing
+    from . import faces, finishing
 except ImportError:  # imported as a plain module beside this file (reels_from_scripts.py)
+    import faces
     import finishing
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1068,6 +1069,8 @@ def render_reel(req: RenderRequest, background: BackgroundTasks) -> StreamingRes
             raw, ext = decode_data_url(scene.image, "image/")
             path = job_dir / f"scene-{i + 1}{ext}"
             path.write_bytes(raw)
+            if not (scene.card or scene.cardClip):  # a card is laid out as it is
+                faces.crop_on_faces(path, 9 / 16 if req.aspectRatio == "9:16" else 16 / 9)
             image_paths.append(path)
 
         voice_path, voice_seconds = None, None
