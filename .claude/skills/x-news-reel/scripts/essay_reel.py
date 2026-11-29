@@ -67,9 +67,10 @@ def main():
         for r in rows:
             rp = []
             for tok in r:
-                ms = int(max(0, lw[k][1] - LEAD - t0) * 1000); k += 1
+                ms = 0 if (i == 0 and OFF <= 0.15) else int(max(0, lw[k][1] - LEAD - t0) * 1000); k += 1   # hook: line 0 is whole on frame 1
                 col = acc if tok in acc_words else "&HFFFFFF&"
-                rp.append(f"{{\\alpha&HFF&\\blur{blur}\\c{col}\\t({ms},{ms + 1},\\alpha&H00&)\\t({ms},{ms + 160},\\blur0)}}{tok}")
+                rp.append(f"{{\\c{col}}}{tok}" if ms == 0 else
+                          f"{{\\alpha&HFF&\\blur{blur}\\c{col}\\t({ms},{ms + 1},\\alpha&H00&)\\t({ms},{ms + 160},\\blur0)}}{tok}")
             parts.append(" ".join(rp))
         if k != len(lw):
             raise SystemExit(f"display line {i} has {k} words but line {i} has {len(lw)} spoken words")
