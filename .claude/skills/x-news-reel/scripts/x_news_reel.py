@@ -2,7 +2,7 @@
 """x-news-reel: brief.json -> checked 1080x1920 reel reacting to 1-2 real X posts.
 
 Usage:
-  python x_news_reel.py BRIEF.json WORKDIR [--voice FILE --words FILE] [--music BED.wav] [--no-gemini]
+  python x_news_reel.py BRIEF.json WORKDIR [--voice FILE --words FILE] [--music BED.wav] [--style FILE] [--no-gemini]
 
 --voice/--words reuse an existing read (words = [[word, start, end, line_index], ...]) and skip the
 paid TTS call. Without them the script reads the script once with Inworld "nap bass" (default) or ElevenLabs Resibo
@@ -14,6 +14,24 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# Style memory: the look as named settings. Defaults = the look Nap approved on 29 Nov 2026 (KarenBench v3, essay reel).
+# A style file (--style FILE or env KGL_REEL_STYLE; Nap's lives in the private repo) overrides any of them:
+# {"settings": {...}, "rules": [{"date", "from", "note", "change"}]}.
+STYLE = {"accent": "#FFD700", "caption_size": 92, "words_per_caption": 3, "kinetic_size": 112, "blur_in": 8,
+         "text_y": 1270, "broll_dim": 0.4, "screenshot_dim": 0.45, "music_under_db": 12, "sfx_volume": 1.0, "max_sfx": 4}
+STYLE_INFO = {"path": None, "rules": 0}
+
+
+def load_style(args):
+    path = args[args.index("--style") + 1] if "--style" in args else os.environ.get("KGL_REEL_STYLE")
+    if path:
+        d = json.load(open(path)); unknown = set(d.get("settings", {})) - set(STYLE)
+        if unknown: raise SystemExit(f"style file has unknown settings {sorted(unknown)}; known: {sorted(STYLE)}")
+        STYLE.update(d.get("settings", {})); STYLE_INFO.update(path=path, rules=len(d.get("rules", [])))
+
+
+def ass_col(hexrgb):
+    h = hexrgb.lstrip("#"); return f"&H{h[4:6]}{h[2:4]}{h[0:2]}&".upper()
 SFX = os.path.join(HERE, "../../../../.agents/skills/hyperframes-media/assets/sfx/")  # Pixabay licence, see CREDITS.md
 FPS, LEAD = 30, 2 / 30
 W_, H_ = 1080, 1920
@@ -130,7 +148,7 @@ Style: Huge,Inter Display ExtraBold,150,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-YEL, WHT = "{\\c&H00D7FF&}", "{\\c&HFFFFFF&}"
+WHT = "{\\c&HFFFFFF&}"
 POP = "{\\fscx135\\fscy135\\t(0,140,\\fscx100\\fscy100)}"
 
 
@@ -139,10 +157,10 @@ def ts(t):
 
 
 def ass_step(brief, words, secs, posts, D, path):
-    ev = []
+    ev = []; acc = ass_col(STYLE["accent"]); YEL = "{\\c" + acc + "}"; n = int(STYLE["words_per_caption"])
     groups = []
     for i in range(len(brief["lines"])):
-        lw = [x for x in words if x[3] == i]; groups += [lw[k:k + 3] for k in range(0, len(lw), 3)]
+        lw = [x for x in words if x[3] == i]; groups += [lw[k:k + n] for k in range(0, len(lw), n)]
     flat = [(g, j) for g in groups for j in range(len(g))]
     for n, (g, j) in enumerate(flat):
         st = 0 if n == 0 else g[j][1] - LEAD
@@ -166,13 +184,14 @@ def ass_step(brief, words, secs, posts, D, path):
             if s.get("mid"):
                 ev.append(f"Dialogue: 4,{ts(word_t(words, s['mid'][1], L) - LEAD)},{ts(b)},Mid,,0,0,0,,{{\\pos(540,760)}}{POP}{s['mid'][0]}")
             if s.get("big"):
-                ev.append(f"Dialogue: 4,{ts(word_t(words, s['big'][1], L) - LEAD)},{ts(b)},Big,,0,0,0,,{{\\pos(540,1010)\\c&H00D7FF&}}{POP}{s['big'][0]}")
+                ev.append(f"Dialogue: 4,{ts(word_t(words, s['big'][1], L) - LEAD)},{ts(b)},Big,,0,0,0,,{{\\pos(540,1010)\\c{acc}}}{POP}{s['big'][0]}")
         elif s["type"] == "end":
             ev.append(f"Dialogue: 4,{ts(a)},{ts(D)},Mid,,0,0,0,,{{\\fad(150,0)\\pos(540,640)}}{s['top']}")
-            ev.append(f"Dialogue: 4,{ts(a)},{ts(D)},Huge,,0,0,0,,{{\\pos(540,820)\\c&H00D7FF&}}{POP}{s['big']}")
+            ev.append(f"Dialogue: 4,{ts(a)},{ts(D)},Huge,,0,0,0,,{{\\pos(540,820)\\c{acc}}}{POP}{s['big']}")
             handles = " and ".join("@" + posts[i]["handle"] for i in sorted(set(used)))
             ev.append(f"Dialogue: 6,{ts(a)},{ts(D)},Src,,0,0,0,,Posts: {handles} on X")
-    open(path, "w").write(HDR + "\n".join(ev) + "\n")
+    hdr = HDR.replace("Style: Cap,Inter Display ExtraBold,92,", f"Style: Cap,Inter Display ExtraBold,{STYLE['caption_size']},")
+    open(path, "w").write(hdr + "\n".join(ev) + "\n")
 
 
 def lufs(f):
@@ -183,7 +202,7 @@ def lufs(f):
 def music_chain(music, voice, D, idx, vlab):
     """Bed from Lyria (or any licensed track): starts on frame 1, about 12 dB under the voice after a gentle sidechain
     duck (measured on KarenBench: 7 dB pre-duck gives ~12 dB under), 1.0 s fade-out ending with the video. Returns (inputs, filtergraph, voice label, bed label)."""
-    g = (lufs(voice) - 7) - lufs(music)
+    g = (lufs(voice) - (STYLE["music_under_db"] - 5)) - lufs(music)   # -5: the gentle duck takes about 5 dB more
     fc = (f"[{idx}:a]aresample=48000,atrim=0:{D},asetpts=N/SR/TB,volume={g:.2f}dB,afade=t=out:st={D - 1.0}:d=1.0[bedraw];"
           f"{vlab}asplit[vmix][vkey];[bedraw][vkey]sidechaincompress=threshold=0.08:ratio=2:attack=15:release=300[bed];")
     return ["-i", music], fc, "[vmix]", "[bed]"
@@ -199,7 +218,7 @@ def audio_step(voice, words, secs, D, wd, limit_db=-2.0, music=None):
     for s in secs:
         if s["type"] == "list": cues.append(("click-soft.mp3", word_t(words, s["items"][0][1], s["lines"]) - LEAD, 0.55))
         if s["type"] == "statement" and s.get("big"): cues.append(("impact-bass-1.mp3", word_t(words, s["big"][1], s["lines"]) - LEAD, 0.28))
-    cues = cues[:4]
+    cues = [(f, t, v * STYLE["sfx_volume"]) for f, t, v in cues][:int(STYLE["max_sfx"])]
     ain = ["-i", voice]; fc = f"[0:a]aresample=48000,apad=whole_dur={D}[v0];"; labs = "[v0]"
     for k, (f, t, vol) in enumerate(cues):
         ain += ["-i", SFX + f]; ms = int(max(0, t) * 1000)
@@ -325,7 +344,7 @@ def main():
     brief_path, wd = sys.argv[1], sys.argv[2]
     args = sys.argv[3:]
     os.makedirs(wd, exist_ok=True)
-    brief = json.load(open(brief_path))
+    brief = json.load(open(brief_path)); load_style(args)
     name = f"CODE_REEL_{brief['topic']}_{brief['date']}"
     out, ass_path = f"{wd}/{name}.mp4", f"{wd}/{name}.ass"
     posts = posts_step(brief, wd)
@@ -349,7 +368,7 @@ def main():
         print(f"true peak {TP} dBTP, lowering the limiter and re-rendering")
     run(["ffmpeg", "-v", "error", "-y", "-i", out, "-vf", "fps=2,scale=216:-2,tile=8x8", "-frames:v", "1", f"{wd}/{name}-sheet-2fps.jpg"])
     ok &= gemini_check(out, brief_path, args, rep)
-    rep.insert(0, f"{name}.mp4  sound effects: {[c[0] for c in cues]}")
+    rep.insert(0, f"{name}.mp4  sound effects: {[c[0] for c in cues]}  style: {STYLE_INFO['path'] or 'defaults'} ({STYLE_INFO['rules']} rules)")
     open(f"{wd}/{name}-checks.txt", "w").write("\n".join(rep) + "\n")
     print("\n".join(rep))
     sys.exit(0 if ok else 1)

@@ -2,7 +2,7 @@
 """Essay mode: a short line of Nap's text as kinetic slam-text over an optional opener screenshot.
 
 Usage:
-  python essay_reel.py BRIEF.json WORKDIR [--voice FILE --words FILE] [--music BED.wav] [--no-gemini]
+  python essay_reel.py BRIEF.json WORKDIR [--voice FILE --words FILE] [--music BED.wav] [--style FILE] [--no-gemini]
 
 Brief (see examples/essay_forgive_brief.json): lines (spoken, word for word), display (one per line, "|" = row
 break, same words as the line, may change case), accent (words shown yellow), optional opener {image, credit,
@@ -11,7 +11,7 @@ Same voice, loudness and checks as x_news_reel.py.
 """
 import json, os, subprocess, sys
 from PIL import Image, ImageEnhance
-from x_news_reel import voice_step, checks, gemini_check, music_chain, ts, ffdur, run, SFX, BG, LEAD, FPS, W_, H_
+from x_news_reel import STYLE, STYLE_INFO, load_style, ass_col, voice_step, checks, gemini_check, music_chain, ts, ffdur, run, SFX, BG, LEAD, FPS, W_, H_
 
 HDR = """[Script Info]
 ScriptType: v4.00+
@@ -34,7 +34,8 @@ TOP, MAXW, TEXT_Y = 260, 960, 1270
 def main():
     brief_path, wd = sys.argv[1], sys.argv[2]; args = sys.argv[3:]
     os.makedirs(wd, exist_ok=True)
-    brief = json.load(open(brief_path)); bdir = os.path.dirname(os.path.abspath(brief_path))
+    brief = json.load(open(brief_path)); bdir = os.path.dirname(os.path.abspath(brief_path)); load_style(args)
+    TEXT_Y, acc = int(STYLE["text_y"]), ass_col(STYLE["accent"]); blur = int(STYLE["blur_in"])
     name = f"CODE_REEL_{brief['topic']}_{brief['date']}"; out, ass_path = f"{wd}/{name}.mp4", f"{wd}/{name}.ass"
     if "--voice" in args:
         voice = args[args.index("--voice") + 1]; words = json.load(open(args[args.index("--words") + 1]))
@@ -56,18 +57,18 @@ def main():
                                 f"{t1 - t0 + 0.6:.2f}", str(k)], capture_output=True, text=True)
             if r.returncode: raise SystemExit("B-roll: " + (r.stderr or r.stdout).strip()[-300:])
             clip = r.stdout.splitlines()[0]
-        brolls.append({"t0": t0, "t1": t1, "clip": clip, "dim": b.get("dim", 0.4), "proc": None})
+        brolls.append({"t0": t0, "t1": t1, "clip": clip, "dim": b.get("dim", STYLE["broll_dim"]), "proc": None})
     ev = []
     for i, txt in enumerate(brief["display"]):
-        lw = [w for w in words if w[3] == i]; acc = set(brief.get("accent", [[]] * len(lines))[i])
+        lw = [w for w in words if w[3] == i]; acc_words = set(brief.get("accent", [[]] * len(lines))[i])
         t0 = starts[i] - LEAD; t1 = (starts[i + 1] - LEAD) if i + 1 < len(lines) else D
         rows = [r.split() for r in txt.split("|")]; k = 0; parts = []
         for r in rows:
             rp = []
             for tok in r:
                 ms = int(max(0, lw[k][1] - LEAD - t0) * 1000); k += 1
-                col = "&H00D7FF&" if tok in acc else "&HFFFFFF&"
-                rp.append(f"{{\\alpha&HFF&\\blur8\\c{col}\\t({ms},{ms + 1},\\alpha&H00&)\\t({ms},{ms + 160},\\blur0)}}{tok}")
+                col = acc if tok in acc_words else "&HFFFFFF&"
+                rp.append(f"{{\\alpha&HFF&\\blur{blur}\\c{col}\\t({ms},{ms + 1},\\alpha&H00&)\\t({ms},{ms + 160},\\blur0)}}{tok}")
             parts.append(" ".join(rp))
         if k != len(lw):
             raise SystemExit(f"display line {i} has {k} words but line {i} has {len(lw)} spoken words")
@@ -76,13 +77,14 @@ def main():
     sh = None
     if op:
         rows = op["title"]
-        title = "\\N".join(rows[:-1] + ["{\\c&H00D7FF&}" + rows[-1]]) if len(rows) > 1 else rows[0]
+        title = "\\N".join(rows[:-1] + ["{\\c" + acc + "}" + rows[-1]]) if len(rows) > 1 else rows[0]
         ev.append(f"Dialogue: 4,{ts(0)},{ts(OFF - 0.05)},Open,,0,0,0,,{{\\pos(540,{TEXT_Y})\\fscx135\\fscy135\\t(0,150,\\fscx100\\fscy100)}}{title}")
         sh = Image.open(os.path.join(bdir, op["image"])).convert("RGB")
         w = min(MAXW, sh.width); h = round(sh.height * w / sh.width)   # downscale only, never upscale
         if w != sh.width: sh = sh.resize((w, h), Image.LANCZOS)
         ev.append(f"Dialogue: 6,{ts(0)},{ts(D)},Src,,0,0,0,,{{\\pos(540,{TOP + h + 60})}}{op['credit']}")
-    open(ass_path, "w").write(HDR + "\n".join(ev) + "\n")
+    hdr = HDR.replace("Style: Kin,Inter Display Black,112,", f"Style: Kin,Inter Display Black,{STYLE['kinetic_size']},")
+    open(ass_path, "w").write(hdr + "\n".join(ev) + "\n")
     # audio: voice + whoosh as the text starts (if opener) + one optional low hit, then the shared loudness chain
     ain = ["-i", voice]; ms_v = int(OFF * 1000)
     fc = f"[0:a]aresample=48000,adelay={ms_v}|{ms_v},apad=whole_dur={D}[v];"; labs = "[v]"; n = 0
@@ -91,6 +93,7 @@ def main():
     if brief.get("hit"):
         hw = [w for w in words if w[3] == brief["hit"]["line"] and w[0] == brief["hit"]["word"]][0]
         cues.append(("impact-bass-1.mp3", hw[1] - LEAD, 0.28))
+    cues = [(f, t, v * STYLE["sfx_volume"]) for f, t, v in cues][:int(STYLE["max_sfx"])]
     for k, (f, t, vol) in enumerate(cues):
         ain += ["-i", SFX + f]; ms = int(max(0, t) * 1000)
         fc += f"[{k + 1}:a]aresample=48000,adelay={ms}|{ms},volume={vol}[s{k}];"; labs += f"[s{k}]"
@@ -129,7 +132,7 @@ def main():
                         clipf = ImageEnhance.Brightness(Image.frombytes("RGB", (W_, H_), raw)).enhance(br["dim"])
                         fr = Image.blend(fr, clipf, max(0, a_))
             if sh is not None and ba < 0.999:   # full brightness during the opener, then 45% under the text; hidden under B-roll
-                x = min(1, max(0, (t - OFF) / 0.3)); x = x * x * (3 - 2 * x); b = (1 - 0.55 * x) * (1 - ba)
+                x = min(1, max(0, (t - OFF) / 0.3)); x = x * x * (3 - 2 * x); b = (1 - (1 - STYLE["screenshot_dim"]) * x) * (1 - ba)
                 pos = ((W_ - sh.width) // 2, TOP)
                 shot = ImageEnhance.Brightness(sh).enhance(b) if b < 0.999 else sh
                 fr.paste(Image.blend(fr.crop((pos[0], pos[1], pos[0] + sh.width, pos[1] + sh.height)), shot, 1 - ba) if ba > 0 else shot, pos)
@@ -143,7 +146,7 @@ def main():
         print(f"true peak {TP} dBTP, lowering the limiter and re-rendering")
     run(["ffmpeg", "-v", "error", "-y", "-i", out, "-vf", "fps=2,scale=270:-2,tile=6x6", "-frames:v", "1", f"{wd}/{name}-sheet-2fps.jpg"])
     ok &= gemini_check(out, brief_path, args, rep)
-    rep.insert(0, f"{name}.mp4  essay mode, {D} s, sound effects: {[c[0] for c in cues]}")
+    rep.insert(0, f"{name}.mp4  essay mode, {D} s, sound effects: {[c[0] for c in cues]}  style: {STYLE_INFO['path'] or 'defaults'} ({STYLE_INFO['rules']} rules)")
     open(f"{wd}/{name}-checks.txt", "w").write("\n".join(rep) + "\n")
     print("\n".join(rep))
     sys.exit(0 if ok else 1)

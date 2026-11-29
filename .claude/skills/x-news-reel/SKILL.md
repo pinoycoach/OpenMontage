@@ -58,6 +58,19 @@ credit to `credits.txt`. The clip plays full frame behind that line, dimmed to 4
 crossfades; the opener screenshot hides while it plays and check 2 skips that stretch. Prefer queries without
 people; check 4 lists any faces it sees. X mode B-roll: not built yet.
 
+## Style memory
+Nap's look lives in a style file in the **private** repo `pinoycoach/viral-reels-og-aistudio`, branch
+`claude/relaxed-dijkstra-43hrm7`, at `kgl/reel-style.json` (never in this public repo). Pass it with `--style FILE`
+or set `KGL_REEL_STYLE`. Without one, the defaults in `x_news_reel.py` reproduce the look approved on 29 Nov 2026.
+- `settings`: `accent` (hex; keep yellow or white, Ben's checklist), `caption_size`, `words_per_caption`,
+  `kinetic_size`, `blur_in` (0 = none), `text_y`, `broll_dim`, `screenshot_dim`, `music_under_db`, `sfx_volume`,
+  `max_sfx`. Unknown keys stop the run.
+- `rules`: every **lasting** note from Nap or Ben ("from now on", "always", "never", "make it the default", "I like
+  this"): append `{date, from, note (their exact words), change}` and change the matching setting in the same
+  commit. A one-off note ("for this reel") goes in the brief, not here. A note that no setting covers: add the rule,
+  say plainly that the code does not do it yet, and propose the change.
+- The report's first line names the style file and its rule count, so every reel shows which look it used.
+
 ## Essay mode
 ```bash
 python .claude/skills/x-news-reel/scripts/essay_reel.py brief.json <workdir>
