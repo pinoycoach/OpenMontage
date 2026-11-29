@@ -240,7 +240,7 @@ def cards_frames(brief, words, secs, posts, D):
 
 
 # ---------- 7. checks ----------
-def checks(brief, out, ass, secs, D):
+def checks(brief, out, ass, shot_end, rows=(130, 1300), dur_range=(25, 32), label="screenshots in frame"):
     rep, ok = [], True
     from faster_whisper import WhisperModel
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", out, "-ac", "1", "-ar", "16000", "-f", "f32le", "-"], capture_output=True).stdout
@@ -259,30 +259,34 @@ def checks(brief, out, ass, secs, D):
             f"  banned words in audio: {banned_audio or 'none'}  in captions: {banned_caps or 'none'}"]
     ok &= c1
     margins = []
-    t, end = 0.0, max(s["t1"] for s in secs if s["type"] == "post")
+    t, end = 0.0, shot_end
     while t < end:
         fr = np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", out, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                                           capture_output=True).stdout, np.uint8).reshape(H_, W_, 3).astype(int)
-        reg = fr[130:1300]
+        reg = fr[rows[0]:rows[1]]
         cols = np.where((np.abs(reg - np.array(BG)).sum(2) > 12).sum(0) > 40)[0]
         txt = np.where((reg.mean(2) > 150).sum(0) > 0)[0]
         if len(cols): margins.append((round(t, 1), cols.min(), W_ - 1 - cols.max(), txt.min() if len(txt) else 999, W_ - 1 - txt.max() if len(txt) else 999))
         t += 0.5
     bad = [m for m in margins if m[1] < 60 or m[2] < 60]
-    c2 = not bad and margins
-    rep += [f"CHECK 2 screenshots in frame: {'PASS' if c2 else 'FAIL'}  ({len(margins)} frames every 0.5 s)",
-            f"  min card margin L/R: {min(m[1] for m in margins)}/{min(m[2] for m in margins)} px (need >= 60)  min text margin L/R: {min(m[3] for m in margins)}/{min(m[4] for m in margins)} px",
-            f"  frames under 60 px: {bad or 'none'}"]
-    ok &= bool(c2)
+    if shot_end <= 0:
+        rep += [f"CHECK 2 {label}: n/a (no screenshot)"]
+    else:
+        c2 = bool(margins) and not bad
+        rep += [f"CHECK 2 {label}: {'PASS' if c2 else 'FAIL'}  ({len(margins)} frames every 0.5 s)"]
+        if margins:
+            rep += [f"  min card margin L/R: {min(m[1] for m in margins)}/{min(m[2] for m in margins)} px (need >= 60)  min text margin L/R: {min(m[3] for m in margins)}/{min(m[4] for m in margins)} px",
+                    f"  frames under 60 px: {bad or 'none'}"]
+        ok &= c2
     pr = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,width,height,r_frame_rate:format=duration", "-of", "json", out]))
     vs = [s for s in pr["streams"] if s["codec_type"] == "video"][0]; dur = float(pr["format"]["duration"])
     eb = subprocess.run(["ffmpeg", "-i", out, "-af", "ebur128=peak=true", "-f", "null", "-"], capture_output=True, text=True).stderr
     I = float(re.findall(r"I:\s+(-?[\d.]+) LUFS", eb)[-1]); TP = float(re.findall(r"Peak:\s+(-?[\d.]+) dBFS", eb)[-1])
     ys = [float(l.split("=")[1]) for l in subprocess.run(["ffmpeg", "-i", out, "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-", "-an", "-f", "null", "-"],
                                                           capture_output=True, text=True).stdout.splitlines() if "YAVG" in l]
-    c3 = (vs["width"], vs["height"]) == (1080, 1920) and vs["r_frame_rate"] == "30/1" and 20 <= dur <= 59 and -15 <= I <= -13 and TP < -1.0 and min(ys) >= 8
+    c3 = (vs["width"], vs["height"]) == (1080, 1920) and vs["r_frame_rate"] == "30/1" and 5 <= dur <= 59 and -15 <= I <= -13 and TP < -1.0 and min(ys) >= 8
     rep += [f"CHECK 3 file: {'PASS' if c3 else 'FAIL'}",
-            f"  {vs['width']}x{vs['height']} {vs['r_frame_rate']} fps, {dur:.2f} s (recipe 25-32 s{'' if 25 <= dur <= 32 else ': OUTSIDE, flag to Ben'}), "
+            f"  {vs['width']}x{vs['height']} {vs['r_frame_rate']} fps, {dur:.2f} s (recipe {dur_range[0]}-{dur_range[1]} s{'' if dur_range[0] <= dur <= dur_range[1] else ': OUTSIDE, flag to Ben'}), "
             f"loudness {I} LUFS, true peak {TP} dBTP (need < -1), frame 1 luma {ys[0]:.1f}, darkest frame {min(ys):.1f} (need >= 8)"]
     ok &= c3
     return ok, rep, TP
@@ -310,7 +314,7 @@ def main():
                                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out], stdin=subprocess.PIPE)
         for fb in cards_frames(brief, words, secs, posts, D): enc.stdin.write(fb)
         enc.stdin.close(); enc.wait()
-        ok, rep, TP = checks(brief, out, open(ass_path).read(), secs, D)
+        ok, rep, TP = checks(brief, out, open(ass_path).read(), max(s["t1"] for s in secs if s["type"] == "post"))
         if TP < -1.0: break
         print(f"true peak {TP} dBTP, lowering the limiter and re-rendering")
     run(["ffmpeg", "-v", "error", "-y", "-i", out, "-vf", "fps=2,scale=216:-2,tile=8x8", "-frames:v", "1", f"{wd}/{name}-sheet-2fps.jpg"])

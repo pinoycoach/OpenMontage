@@ -1,6 +1,6 @@
 ---
 name: x-news-reel
-description: Make a checked 9:16 reel that reacts to 1-2 real X posts (screenshots + Nap's Resibo voice + word captions + kinetic text + end question), proven on KarenBench v3. Use when Ben or Nap sends a short brief with post links and a script.
+description: Make a checked 9:16 reel from a short brief, in Nap's voice. X mode reacts to 1-2 real X posts (screenshots, word captions, kinetic text, end question; proven on KarenBench v3). Essay mode turns a short line of Nap's text into kinetic slam-text over an optional opener screenshot (proven on the 29 Nov essay reel). Use when Ben or Nap sends post links and a script, or a line to make into a reel.
 ---
 
 # x-news-reel
@@ -39,6 +39,19 @@ python .claude/skills/x-news-reel/scripts/x_news_reel.py brief.json <workdir>
    the second post, click on the first list item, low hit on the statement's big line); two-pass linear loudness to
    -14 LUFS, limiter, AAC 192k (160k overshoots true peak by about 3 dB); 0.8 s end fade.
 4. Runs the three checks and writes `<name>-checks.txt` and `<name>-sheet-2fps.jpg`. Exit code 1 = a check failed.
+
+## Essay mode
+```bash
+python .claude/skills/x-news-reel/scripts/essay_reel.py brief.json <workdir>
+```
+Brief like `examples/essay_brief.json`: `lines` (spoken, word for word), `display` (one per line, `|` breaks rows,
+same words, case may change), `accent` (words shown yellow), `duration` (seconds, e.g. 12), optional `hit`
+{line, word} for one low hit, optional `opener` {image (path next to the brief), credit, title rows, seconds}.
+Frame 1 is the opener screenshot (960 px wide, never upscaled) with the title slamming in; then each phrase
+reveals word by word as it is spoken (blur-in), the screenshot dims to 45% at the top with its credit line, and
+the last line holds. Same voice, loudness, limiter and checks (check 2 measures the opener screenshot; n/a without
+one; check 3 holds the exact duration). Personal or political briefs and their images stay out of this public repo:
+keep them in the private repo or Drive.
 
 ## The three checks (all must PASS before upload; paste the results with the upload)
 1. **Words:** local speech-to-text (faster-whisper small.en) on the final file matches the script (letters identical
