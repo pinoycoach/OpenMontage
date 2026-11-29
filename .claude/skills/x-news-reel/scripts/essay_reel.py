@@ -2,7 +2,7 @@
 """Essay mode: a short line of Nap's text as kinetic slam-text over an optional opener screenshot.
 
 Usage:
-  python essay_reel.py BRIEF.json WORKDIR [--voice FILE --words FILE]
+  python essay_reel.py BRIEF.json WORKDIR [--voice FILE --words FILE] [--no-gemini]
 
 Brief (see examples/essay_forgive_brief.json): lines (spoken, word for word), display (one per line, "|" = row
 break, same words as the line, may change case), accent (words shown yellow), optional opener {image, credit,
@@ -11,7 +11,7 @@ Same voice, loudness and checks as x_news_reel.py.
 """
 import json, os, subprocess, sys
 from PIL import Image, ImageEnhance
-from x_news_reel import voice_step, checks, ts, ffdur, run, SFX, BG, LEAD, FPS, W_, H_
+from x_news_reel import voice_step, checks, gemini_check, ts, ffdur, run, SFX, BG, LEAD, FPS, W_, H_
 
 HDR = """[Script Info]
 ScriptType: v4.00+
@@ -109,6 +109,7 @@ def main():
         if TP < -1.0: break
         print(f"true peak {TP} dBTP, lowering the limiter and re-rendering")
     run(["ffmpeg", "-v", "error", "-y", "-i", out, "-vf", "fps=2,scale=270:-2,tile=6x6", "-frames:v", "1", f"{wd}/{name}-sheet-2fps.jpg"])
+    ok &= gemini_check(out, brief_path, args, rep)
     rep.insert(0, f"{name}.mp4  essay mode, {D} s, sound effects: {[c[0] for c in cues]}")
     open(f"{wd}/{name}-checks.txt", "w").write("\n".join(rep) + "\n")
     print("\n".join(rep))

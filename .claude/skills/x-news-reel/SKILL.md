@@ -53,7 +53,7 @@ the last line holds. Same voice, loudness, limiter and checks (check 2 measures 
 one; check 3 holds the exact duration). Personal or political briefs and their images stay out of this public repo:
 keep them in the private repo or Drive.
 
-## The three checks (all must PASS before upload; paste the results with the upload)
+## The four checks (all must PASS before upload; paste the results with the upload)
 1. **Words:** local speech-to-text (faster-whisper small.en) on the final file matches the script (letters identical
    or >= 97% similar; "Karen bench" for KarenBench is spacing only); no banned word in the audio or the captions.
 2. **Screenshots in frame:** a frame every 0.5 s through the post sections; every card >= 60 px inside both edges,
@@ -61,13 +61,19 @@ keep them in the private repo or Drive.
 3. **File:** 1080x1920, 30 fps, 25-32 s (flag to Ben if outside), -14 LUFS +-1, true peak < -1 dBTP, no frame darker
    than luma 8, frame 1 is the picture.
 
+4. **Gemini watch + listen** (paid, about $0.01 a reel on `gemini-3.8-flash`; show the cost first): a 360x640 proxy
+   goes inline to the Gemini API (`scripts/gemini_review.py`; key in the environment's network secrets for
+   `generativelanguage.googleapis.com`, header `x-goog-api-key`). It must hear the script word for word and find no
+   audio or visual problem a viewer would notice. Its "sensitive" list (faces, logos, political content) is for Nap
+   and Ben, not a FAIL. `--no-gemini` skips it (say so in the report).
+
 If a check fails: fix the input or the script and re-run. Never hand-edit the output.
 
 ## Then
 - Look at the 2 fps sheet yourself (faces beyond profile photos, anything cut off, captions over the card).
 - Upload `CODE_REEL_<topic>_<YYYY-MM-DD>.mp4` (and a thumbnail frame of the highlight) to KGL DELIVERIES (folder
   `1xrrNwBztvx0bBsOgvitvHChG9c0rlPBL`) through the Google Drive connector; log DONE with files and cost.
-- Not checked by this skill: how it sounds (nobody listens). Say so; Ben QAs before Nap posts.
+- Gemini listens, but it is not a person: Ben QAs before Nap posts.
 
 ## Limits
 No real person's voice or likeness beyond their public post screenshot with credit. No politics. No AI images of

@@ -2,7 +2,7 @@
 """x-news-reel: brief.json -> checked 1080x1920 reel reacting to 1-2 real X posts.
 
 Usage:
-  python x_news_reel.py BRIEF.json WORKDIR [--voice FILE --words FILE]
+  python x_news_reel.py BRIEF.json WORKDIR [--voice FILE --words FILE] [--no-gemini]
 
 --voice/--words reuse an existing read (words = [[word, start, end, line_index], ...]) and skip the
 paid TTS call. Without them the script reads the script once with Inworld "nap bass" (default) or ElevenLabs Resibo
@@ -292,6 +292,15 @@ def checks(brief, out, ass, shot_end, rows=(130, 1300), dur_range=(25, 32), labe
     return ok, rep, TP
 
 
+def gemini_check(out, brief_path, args, rep):
+    """Check 4 (paid, about $0.01): Gemini watches and listens. Skipped with --no-gemini."""
+    if "--no-gemini" in args:
+        rep.append("CHECK 4 Gemini watch + listen: skipped (--no-gemini)"); return True
+    r = subprocess.run([sys.executable, os.path.join(HERE, "gemini_review.py"), out, brief_path], capture_output=True, text=True)
+    rep += (r.stdout.strip() or f"CHECK 4 Gemini watch + listen: ERROR {r.stderr.strip()[-300:]}").splitlines()
+    return r.returncode == 0
+
+
 def main():
     brief_path, wd = sys.argv[1], sys.argv[2]
     args = sys.argv[3:]
@@ -318,6 +327,7 @@ def main():
         if TP < -1.0: break
         print(f"true peak {TP} dBTP, lowering the limiter and re-rendering")
     run(["ffmpeg", "-v", "error", "-y", "-i", out, "-vf", "fps=2,scale=216:-2,tile=8x8", "-frames:v", "1", f"{wd}/{name}-sheet-2fps.jpg"])
+    ok &= gemini_check(out, brief_path, args, rep)
     rep.insert(0, f"{name}.mp4  sound effects: {[c[0] for c in cues]}")
     open(f"{wd}/{name}-checks.txt", "w").write("\n".join(rep) + "\n")
     print("\n".join(rep))
