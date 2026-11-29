@@ -27,10 +27,11 @@ python .claude/skills/x-news-reel/scripts/x_news_reel.py brief.json <workdir>
 ```
 1. Verifies each post's text, handle and time through the public fxtwitter API, then captures the real post from
    X's own embed at 3x (dark theme, transparent corners), with the highlight's position.
-2. Reads the whole script once in the default voice (see OpenMontage CLAUDE.md: Resibo on ElevenLabs,
-   `a2LRbFGZQYkV5Qc6kKql`, multilingual v2, stability 0.5, similarity 0.75, style 0, speed 1.0, no processing).
-   **Paid call: show the cost first** (about 0.4 credits a character on Nap's plan; KarenBench was 157 for 392).
-   `--voice FILE --words FILE` reuses an existing read for $0.
+2. Reads the whole script once in the default voice: Inworld "nap bass" (`default-jfl5isenyc81jxu-mhrkeq__nap_bass`,
+   `inworld-tts-1-max`, default settings, no processing), Nap's clone from his 60 s Resibo sample (default since
+   29 Nov 2026). **Paid call: show the cost first** (about $10 per million characters: a 30 s reel is about $0.004).
+   Brief `"voice": {"provider": "elevenlabs"}` uses the Resibo voice on ElevenLabs instead (about 0.4 credits a
+   character). `--voice FILE --words FILE` reuses an existing read for $0.
 3. Builds: frame 1 = first post (no fade-in); posts 900 px wide, centred, gentle push, punch-in capped at 960 px
    (always >= 60 px inside both edges) with a yellow highlighter on the key words; 0.25 s crossfades; word-by-word
    captions 2 frames early, 3 words a box, yellow on the spoken word; "Source: @handle on X, <date>" under each post;
@@ -57,10 +58,10 @@ If a check fails: fix the input or the script and re-run. Never hand-edit the ou
 
 ## Limits
 No real person's voice or likeness beyond their public post screenshot with credit. No politics. No AI images of
-Jesus, Mary or the saints. Never upscale. No posting: Nap posts. Spend: ElevenLabs credits only unless Ben or Nap
-okay more. Stop by 8 PM PHT.
+Jesus, Mary or the saints. Never upscale. No posting: Nap posts. Spend: voice credits only (Inworld by default) unless Ben or
+Nap okay more. Stop by 8 PM PHT.
 
 ## Needs in the session
 Node + Playwright (pre-installed in cloud sessions), ffmpeg with libass, Python with numpy, Pillow,
-`faster-whisper` (`pip install faster-whisper`), the Inter fonts, and the ElevenLabs key saved for
-`api.elevenlabs.io` in the environment's network secrets.
+`faster-whisper` (`pip install faster-whisper`), the Inter fonts, and the Inworld key (and, for the ElevenLabs
+option, the ElevenLabs key) saved in the environment's network secrets.

@@ -5,7 +5,8 @@ Usage:
   python x_news_reel.py BRIEF.json WORKDIR [--voice FILE --words FILE]
 
 --voice/--words reuse an existing read (words = [[word, start, end, line_index], ...]) and skip the
-paid TTS call. Without them the script calls ElevenLabs once (key is injected by the session proxy).
+paid TTS call. Without them the script reads the script once with Inworld "nap bass" (default) or ElevenLabs Resibo
+(brief "voice": {"provider": "elevenlabs"}); keys are injected by the session proxy.
 Writes WORKDIR/CODE_REEL_<topic>_<date>.mp4, a 2 fps sheet and a checks report; exits 1 if a check fails.
 """
 import json, os, re, subprocess, sys, base64, urllib.request, difflib
@@ -18,9 +19,11 @@ FPS, LEAD = 30, 2 / 30
 W_, H_ = 1080, 1920
 BG = (15, 20, 25)
 BASE, ZMAX = 900, 960 / 900          # 900 px wide, never wider than 960 (>= 60 px inside both edges)
-DEFAULT_VOICE = {"voice_id": "a2LRbFGZQYkV5Qc6kKql", "model": "eleven_multilingual_v2",
-                 "settings": {"stability": 0.5, "similarity_boost": 0.75, "style": 0.0,
-                              "use_speaker_boost": True, "speed": 1.0}}
+# Default (Nap, 29 Nov 2026): Inworld "nap bass", cloned from his 60 s Resibo sample. Brief "voice": {"provider": "elevenlabs"} switches back.
+VOICES = {"inworld": {"voice_id": "default-jfl5isenyc81jxu-mhrkeq__nap_bass", "model": "inworld-tts-1-max"},
+          "elevenlabs": {"voice_id": "a2LRbFGZQYkV5Qc6kKql", "model": "eleven_multilingual_v2",
+                         "settings": {"stability": 0.5, "similarity_boost": 0.75, "style": 0.0,
+                                      "use_speaker_boost": True, "speed": 1.0}}}
 
 
 def run(cmd, **kw):
@@ -53,8 +56,25 @@ def posts_step(brief, wd):
 
 # ---------- 2. voice ----------
 def voice_step(brief, wd):
-    v = {**DEFAULT_VOICE, **brief.get("voice", {})}
+    prov = brief.get("voice", {}).get("provider", "inworld")
+    v = {**VOICES[prov], **brief.get("voice", {})}
     lines = brief["lines"]; text = " ".join(lines)
+    if prov == "inworld":
+        body = {"text": text, "voiceId": v["voice_id"], "modelId": v["model"],
+                "audioConfig": {"audioEncoding": "MP3", "sampleRateHertz": 48000}, "timestampType": "WORD"}
+        r = urllib.request.Request("https://api.inworld.ai/tts/v1/voice", data=json.dumps(body).encode(),
+                                   headers={"Content-Type": "application/json"})
+        d = json.load(urllib.request.urlopen(r, timeout=180))
+        print(f"Inworld characters: {d['usage']['processedCharactersCount']} (about ${d['usage']['processedCharactersCount'] * 10e-6:.4f})")
+        open(f"{wd}/voice.mp3", "wb").write(base64.b64decode(d["audioContent"]))
+        a = d["timestampInfo"]["wordAlignment"]
+        toks = [(x, s, e) for x, s, e in zip(a["words"], a["wordStartTimeSeconds"], a["wordEndTimeSeconds"]) if re.search(r"[A-Za-z0-9]", x)]
+        words = [[x, None, None, li] for li, l in enumerate(lines) for x in l.split()]
+        if len(words) != len(toks):
+            raise SystemExit(f"Inworld returned {len(toks)} words for {len(words)} script words; check the script for symbols it splits")
+        for wd_, (x, s, e) in zip(words, toks): wd_[1], wd_[2] = s, e
+        json.dump(words, open(f"{wd}/words.json", "w"))
+        return f"{wd}/voice.mp3", words
     body = {"text": text, "model_id": v["model"], "voice_settings": v["settings"]}
     r = urllib.request.Request(f"https://api.elevenlabs.io/v1/text-to-speech/{v['voice_id']}/with-timestamps?output_format=mp3_44100_128",
                                data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
