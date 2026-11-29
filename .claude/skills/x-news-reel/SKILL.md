@@ -50,6 +50,14 @@ on frame 1, sits about 12 dB under the voice after a gentle sidechain duck, and 
 Lyria terms: commercial use of the song is not addressed and every song carries an inaudible SynthID watermark; tell
 Nap before a reel with Lyria music is monetised.
 
+## B-roll (hybrid, essay mode for now)
+Add `"broll": [{"line": 1, "query": "candles in a dark church"}]` to an essay brief (or `"clip": "file.mp4"` for your
+own footage). `scripts/broll.py` fetches a free Pixabay clip (key: environment variable `PIXABAY_KEY`), never
+upscales (vertical >= 1080x1920 cover-cropped, else a landscape >= 1920 wide shown as a band), and writes the
+credit to `credits.txt`. The clip plays full frame behind that line, dimmed to 40% (`"dim"`), with 0.25 s
+crossfades; the opener screenshot hides while it plays and check 2 skips that stretch. Prefer queries without
+people; check 4 lists any faces it sees. X mode B-roll: not built yet.
+
 ## Essay mode
 ```bash
 python .claude/skills/x-news-reel/scripts/essay_reel.py brief.json <workdir>

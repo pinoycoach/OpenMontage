@@ -46,6 +46,17 @@ def main():
         raise SystemExit(f"voice ({aud:.2f} s) + opener ({OFF} s) does not fit {D} s with a 0.5 s hold; shorten the text or raise duration")
     words = [[w[0], w[1] + OFF, w[2] + OFF, w[3]] for w in words]
     lines = brief["lines"]; starts = [min(w[1] for w in words if w[3] == i) for i in range(len(lines))]
+    ends = [(starts[i + 1] if i + 1 < len(lines) else D) for i in range(len(lines))]
+    brolls = []   # hybrid: B-roll behind a line, full frame, dimmed, 0.25 s crossfades
+    for k, b in enumerate(brief.get("broll", [])):
+        t0, t1 = starts[b["line"]] - LEAD, ends[b["line"]]
+        clip = os.path.join(bdir, b["clip"]) if b.get("clip") else None
+        if not clip:
+            r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "broll.py"), wd, b["query"],
+                                f"{t1 - t0 + 0.6:.2f}", str(k)], capture_output=True, text=True)
+            if r.returncode: raise SystemExit("B-roll: " + (r.stderr or r.stdout).strip()[-300:])
+            clip = r.stdout.splitlines()[0]
+        brolls.append({"t0": t0, "t1": t1, "clip": clip, "dim": b.get("dim", 0.4), "proc": None})
     ev = []
     for i, txt in enumerate(brief["display"]):
         lw = [w for w in words if w[3] == i]; acc = set(brief.get("accent", [[]] * len(lines))[i])
@@ -101,16 +112,33 @@ def main():
                                 "-i", f"{wd}/master.wav", "-filter_complex", f"[0:v]subtitles={ass_path}:fontsdir=/usr/share/fonts,format=yuv420p[v]",
                                 "-map", "[v]", "-map", "1:a", "-t", str(D), "-c:v", "libx264", "-preset", "slow", "-crf", "19",
                                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out], stdin=subprocess.PIPE)
+        for br in brolls:
+            if br["proc"]: br["proc"].kill()
+            br["proc"] = None
         for f in range(int(round(D * FPS))):
             t = f / FPS; fr = Image.new("RGB", (W_, H_), BG)
-            if sh is not None:   # full brightness during the opener, then dims to 45% under the text
-                x = min(1, max(0, (t - OFF) / 0.3)); x = x * x * (3 - 2 * x); b = 1 - 0.55 * x
-                fr.paste(ImageEnhance.Brightness(sh).enhance(b) if b < 0.999 else sh, ((W_ - sh.width) // 2, TOP))
+            ba = 0.0
+            for br in brolls:   # stream each clip's frames while its line (plus the crossfades) is on screen
+                if br["t0"] - 0.25 <= t < br["t1"] + 0.25:
+                    if br["proc"] is None:
+                        br["proc"] = subprocess.Popen(["ffmpeg", "-v", "error", "-i", br["clip"], "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    raw = br["proc"].stdout.read(W_ * H_ * 3)
+                    if len(raw) == W_ * H_ * 3:
+                        a_ = min(1, (t - br["t0"] + 0.25) / 0.25, (br["t1"] + 0.25 - t) / 0.25); ba = max(ba, a_)
+                        clipf = ImageEnhance.Brightness(Image.frombytes("RGB", (W_, H_), raw)).enhance(br["dim"])
+                        fr = Image.blend(fr, clipf, max(0, a_))
+            if sh is not None and ba < 0.999:   # full brightness during the opener, then 45% under the text; hidden under B-roll
+                x = min(1, max(0, (t - OFF) / 0.3)); x = x * x * (3 - 2 * x); b = (1 - 0.55 * x) * (1 - ba)
+                pos = ((W_ - sh.width) // 2, TOP)
+                shot = ImageEnhance.Brightness(sh).enhance(b) if b < 0.999 else sh
+                fr.paste(Image.blend(fr.crop((pos[0], pos[1], pos[0] + sh.width, pos[1] + sh.height)), shot, 1 - ba) if ba > 0 else shot, pos)
             enc.stdin.write(fr.tobytes())
         enc.stdin.close(); enc.wait()
         rows = (TOP - 10, TOP + (sh.height if sh is not None else 0) + 10)
         ok, rep, TP = checks(brief, out, open(ass_path).read(), D if sh is not None else 0, rows=rows,
-                             dur_range=(D - 0.1, D + 0.1), label="opener screenshot in frame")
+                             dur_range=(D - 0.1, D + 0.1), label="opener screenshot in frame",
+                             skip=[(br["t0"], br["t1"]) for br in brolls])
         if TP < -1.0: break
         print(f"true peak {TP} dBTP, lowering the limiter and re-rendering")
     run(["ffmpeg", "-v", "error", "-y", "-i", out, "-vf", "fps=2,scale=270:-2,tile=6x6", "-frames:v", "1", f"{wd}/{name}-sheet-2fps.jpg"])

@@ -258,7 +258,7 @@ def cards_frames(brief, words, secs, posts, D):
 
 
 # ---------- 7. checks ----------
-def checks(brief, out, ass, shot_end, rows=(130, 1300), dur_range=(25, 32), label="screenshots in frame"):
+def checks(brief, out, ass, shot_end, rows=(130, 1300), dur_range=(25, 32), label="screenshots in frame", skip=()):
     rep, ok = [], True
     from faster_whisper import WhisperModel
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", out, "-ac", "1", "-ar", "16000", "-f", "f32le", "-"], capture_output=True).stdout
@@ -279,6 +279,8 @@ def checks(brief, out, ass, shot_end, rows=(130, 1300), dur_range=(25, 32), labe
     margins = []
     t, end = 0.0, shot_end
     while t < end:
+        if any(a0 - 0.3 <= t <= a1 + 0.3 for a0, a1 in skip):
+            t += 0.5; continue
         fr = np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", out, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                                           capture_output=True).stdout, np.uint8).reshape(H_, W_, 3).astype(int)
         reg = fr[rows[0]:rows[1]]
