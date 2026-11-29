@@ -64,7 +64,8 @@ Nap's look lives in a style file in the **private** repo `pinoycoach/viral-reels
 or set `KGL_REEL_STYLE`. Without one, the defaults in `x_news_reel.py` reproduce the look approved on 29 Nov 2026.
 - `settings`: `accent` (hex; keep yellow or white, Ben's checklist), `caption_size`, `words_per_caption`,
   `kinetic_size`, `blur_in` (0 = none), `text_y`, `broll_dim`, `screenshot_dim`, `music_under_db`, `sfx_volume`,
-  `max_sfx`. Unknown keys stop the run.
+  `max_sfx`, `min_seconds` (10: Facebook pays from 10 s, per Nap) and `min_seconds_essay` (7: an essay hook reel
+  is the hook for the long caption). Check 3 fails a shorter reel. Unknown keys stop the run.
 - `rules`: every **lasting** note from Nap or Ben ("from now on", "always", "never", "make it the default", "I like
   this"): append `{date, from, note (their exact words), change}` and change the matching setting in the same
   commit. A one-off note ("for this reel") goes in the brief, not here. A note that no setting covers: add the rule,

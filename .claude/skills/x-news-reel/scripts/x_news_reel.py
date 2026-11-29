@@ -18,7 +18,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # A style file (--style FILE or env KGL_REEL_STYLE; Nap's lives in the private repo) overrides any of them:
 # {"settings": {...}, "rules": [{"date", "from", "note", "change"}]}.
 STYLE = {"accent": "#FFD700", "caption_size": 92, "words_per_caption": 3, "kinetic_size": 112, "blur_in": 8,
-         "text_y": 1270, "broll_dim": 0.4, "screenshot_dim": 0.45, "music_under_db": 12, "sfx_volume": 1.0, "max_sfx": 4}
+         "text_y": 1270, "broll_dim": 0.4, "screenshot_dim": 0.45, "music_under_db": 12, "sfx_volume": 1.0, "max_sfx": 4,
+         "min_seconds": 10, "min_seconds_essay": 7}   # Nap, 29 Nov: Facebook pays from 10 s; an essay hook reel may be 7 s
 STYLE_INFO = {"path": None, "rules": 0}
 
 
@@ -354,7 +355,7 @@ def cards_frames(brief, words, secs, posts, D):
 
 
 # ---------- 7. checks ----------
-def checks(brief, out, ass, shot_end, rows=(130, 1300), dur_range=(25, 32), label="screenshots in frame", skip=()):
+def checks(brief, out, ass, shot_end, rows=(130, 1300), dur_range=(25, 32), label="screenshots in frame", skip=(), min_dur=None):
     rep, ok = [], True
     from faster_whisper import WhisperModel
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", out, "-ac", "1", "-ar", "16000", "-f", "f32le", "-"], capture_output=True).stdout
@@ -400,10 +401,10 @@ def checks(brief, out, ass, shot_end, rows=(130, 1300), dur_range=(25, 32), labe
     I = float(re.findall(r"I:\s+(-?[\d.]+) LUFS", eb)[-1]); TP = float(re.findall(r"Peak:\s+(-?[\d.]+) dBFS", eb)[-1])
     ys = [float(l.split("=")[1]) for l in subprocess.run(["ffmpeg", "-i", out, "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-", "-an", "-f", "null", "-"],
                                                           capture_output=True, text=True).stdout.splitlines() if "YAVG" in l]
-    c3 = (vs["width"], vs["height"]) == (1080, 1920) and vs["r_frame_rate"] == "30/1" and 5 <= dur <= 59 and -15 <= I <= -13 and TP < -1.0 and min(ys) >= 8
+    c3 = (vs["width"], vs["height"]) == (1080, 1920) and vs["r_frame_rate"] == "30/1" and (STYLE["min_seconds"] if min_dur is None else min_dur) <= dur <= 59 and -15 <= I <= -13 and TP < -1.0 and min(ys) >= 8
     rep += [f"CHECK 3 file: {'PASS' if c3 else 'FAIL'}",
             f"  {vs['width']}x{vs['height']} {vs['r_frame_rate']} fps, {dur:.2f} s (recipe {dur_range[0]}-{dur_range[1]} s{'' if dur_range[0] <= dur <= dur_range[1] else ': OUTSIDE, flag to Ben'}), "
-            f"loudness {I} LUFS, true peak {TP} dBTP (need < -1), frame 1 luma {ys[0]:.1f}, darkest frame {min(ys):.1f} (need >= 8)"]
+            f"minimum {STYLE['min_seconds'] if min_dur is None else min_dur} s, loudness {I} LUFS, true peak {TP} dBTP (need < -1), frame 1 luma {ys[0]:.1f}, darkest frame {min(ys):.1f} (need >= 8)"]
     ok &= c3
     return ok, rep, TP
 

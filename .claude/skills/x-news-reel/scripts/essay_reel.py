@@ -142,7 +142,7 @@ def main():
         enc.stdin.close(); enc.wait()
         rows = (TOP - 10, TOP + (sh.height if sh is not None else 0) + 10)
         ok, rep, TP = checks(brief, out, open(ass_path).read(), D if sh is not None else 0, rows=rows,
-                             dur_range=(D - 0.1, D + 0.1), label="opener screenshot in frame",
+                             dur_range=(D - 0.1, D + 0.1), label="opener screenshot in frame", min_dur=STYLE["min_seconds_essay"],
                              skip=[(br["t0"], br["t1"]) for br in brolls])
         if TP < -1.0: break
         print(f"true peak {TP} dBTP, lowering the limiter and re-rendering")
