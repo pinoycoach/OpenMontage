@@ -59,8 +59,8 @@ crossfades; the opener screenshot hides while it plays and check 2 skips that st
 people; check 4 lists any faces it sees. X mode B-roll: not built yet.
 
 ## Style memory
-Nap's look lives in a style file in the **private** repo `pinoycoach/viral-reels-og-aistudio`, branch
-`claude/relaxed-dijkstra-43hrm7`, at `kgl/reel-style.json` (never in this public repo). Pass it with `--style FILE`
+Nap's look lives in a style file in the **private** repo `pinoycoach/viral-reels-og-aistudio` (on `main`),
+at `kgl/reel-style.json` (never in this public repo). Pass it with `--style FILE`
 or set `KGL_REEL_STYLE`. Without one, the defaults in `x_news_reel.py` reproduce the look approved on 29 Nov 2026.
 - `settings`: `accent` (hex; keep yellow or white, Ben's checklist), `caption_size`, `words_per_caption`,
   `kinetic_size`, `blur_in` (0 = none), `text_y`, `broll_dim`, `screenshot_dim`, `music_under_db`, `sfx_volume`,
