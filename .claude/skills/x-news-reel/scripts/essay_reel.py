@@ -11,7 +11,7 @@ Same voice, loudness and checks as x_news_reel.py.
 """
 import json, os, subprocess, sys
 from PIL import Image, ImageEnhance
-from x_news_reel import STYLE, STYLE_INFO, load_style, ass_col, voice_step, checks, gemini_check, music_chain, ts, ffdur, run, SFX, BG, LEAD, FPS, W_, H_
+from x_news_reel import STYLE, STYLE_INFO, load_style, ass_col, voice_step, prep_voice, hook_gate, checks, gemini_check, music_chain, ts, ffdur, run, SFX, BG, LEAD, FPS, W_, H_
 
 HDR = """[Script Info]
 ScriptType: v4.00+
@@ -41,6 +41,7 @@ def main():
         voice = args[args.index("--voice") + 1]; words = json.load(open(args[args.index("--words") + 1]))
     else:
         voice, words = voice_step(brief, wd)
+    voice, words = prep_voice(voice, words, wd)
     op = brief.get("opener"); OFF = op["seconds"] if op else 0.0
     aud = ffdur(voice); D = float(brief.get("duration", round(OFF + aud + 1.5, 2)))
     if OFF + aud + 0.5 > D:
@@ -145,6 +146,8 @@ def main():
         if TP < -1.0: break
         print(f"true peak {TP} dBTP, lowering the limiter and re-rendering")
     run(["ffmpeg", "-v", "error", "-y", "-i", out, "-vf", "fps=2,scale=270:-2,tile=6x6", "-frames:v", "1", f"{wd}/{name}-sheet-2fps.jpg"])
+    g_ok, g_rep = hook_gate(out, voice, voice_offset=OFF, text_rows=(TEXT_Y - 260, TEXT_Y + 260), skip_rows=((0, 110),))
+    ok &= g_ok; rep += g_rep
     ok &= gemini_check(out, brief_path, args, rep)
     rep.insert(0, f"{name}.mp4  essay mode, {D} s, sound effects: {[c[0] for c in cues]}  style: {STYLE_INFO['path'] or 'defaults'} ({STYLE_INFO['rules']} rules)")
     open(f"{wd}/{name}-checks.txt", "w").write("\n".join(rep) + "\n")

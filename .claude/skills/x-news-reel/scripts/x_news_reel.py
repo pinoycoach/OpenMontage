@@ -57,16 +57,27 @@ def tweet_id(url):
 
 
 # ---------- 1. posts: verify text, capture screenshots ----------
+def norm_sections(brief):
+    """Each post section gets a list of highlights [{text, at, line?}] (the old single highlight still works)."""
+    for s in brief["sections"]:
+        if s["type"] != "post": continue
+        hl = list(s.get("highlights", []))
+        if not hl and s.get("highlight_at") and brief["posts"][s["post"]].get("highlight"):
+            hl = [{"text": brief["posts"][s["post"]]["highlight"], "at": s["highlight_at"]}]
+        s["highlights"] = hl
+
+
 def posts_step(brief, wd):
     out = []
     for k, p in enumerate(brief["posts"]):
+        needles = [h["text"] for s in brief["sections"] if s["type"] == "post" and s["post"] == k for h in s["highlights"]]
         tid = tweet_id(p["url"])
         d = json.load(urllib.request.urlopen(f"https://api.fxtwitter.com/i/status/{tid}", timeout=30))["tweet"]
         png, boxf = f"{wd}/post{k}.png", f"{wd}/post{k}_box.json"
-        run(["node", os.path.join(HERE, "shot.js"), tid, p.get("highlight", ""), png, boxf])
+        run(["node", os.path.join(HERE, "shot.js"), tid, json.dumps(needles), png, boxf])
         im = Image.open(png).convert("RGBA")
         bg = Image.new("RGBA", im.size, BG + (255,)); bg.alpha_composite(im); bg.convert("RGB").save(png)
-        out.append({"png": png, "box": json.load(open(boxf)), "handle": d["author"]["screen_name"],
+        out.append({"png": png, "boxes": dict(zip(needles, json.load(open(boxf)))), "handle": d["author"]["screen_name"],
                     "created_at": d["created_at"], "text": d["text"]})
         print(f"post {k}: @{d['author']['screen_name']} {d['created_at']}: {d['text']!r}")
     return out
@@ -109,6 +120,55 @@ def voice_step(brief, wd):
     return f"{wd}/voice.mp3", words
 
 
+def prep_voice(voice, words, wd):
+    """Hook rule: speech starts within 0.15 s, and pauses between lines are cut to 0.30 s. Cuts sit in the silent
+    middle of each pause (5 ms fades), so no word is touched. Returns the new voice file and shifted word times."""
+    SR = 48000
+    x = np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", "-i", voice, "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"],
+                                     capture_output=True).stdout, np.float32).copy()
+    cuts = []   # (start, end) seconds to remove
+    if words[0][1] > 0.08: cuts.append((0.0, words[0][1] - 0.05))
+    for a, b in zip(words, words[1:]):
+        gap = b[1] - a[2]
+        if b[3] != a[3] and gap > 0.36:
+            mid = (a[2] + b[1]) / 2; rm = gap - 0.30
+            cuts.append((mid - rm / 2, mid + rm / 2))
+    if not cuts: return voice, words
+    parts, pos, f = [], 0, int(0.005 * SR); ramp = np.linspace(0, 1, f, dtype=np.float32)
+    for c0, c1 in cuts:
+        seg = x[pos:int(c0 * SR)].copy()
+        if len(seg) > 2 * f: seg[-f:] *= ramp[::-1]
+        parts.append(seg); pos = int(c1 * SR)
+    tail = x[pos:].copy(); parts.append(tail)
+    for seg in parts[1:]:
+        if len(seg) > 2 * f: seg[:f] *= ramp
+    out = f"{wd}/voice_tight.wav"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "f32le", "-ar", str(SR), "-ac", "1", "-i", "-", "-c:a", "pcm_s16le", out],
+                   input=np.concatenate(parts).tobytes(), check=True)
+    def shift(t): return t - sum(min(t, c1) - c0 for c0, c1 in cuts if t > c0)
+    nw = [[w[0], shift(w[1]), shift(w[2]), w[3]] for w in words]
+    print(f"voice tightened: {sum(c1 - c0 for c0, c1 in cuts):.2f} s of silence removed in {len(cuts)} cuts; first word at {nw[0][1]:.2f} s")
+    return out, nw
+
+
+def plan_events(secs, words):
+    """Pacing rule: something changes on screen by 1.0 s and at least every 2.8 s. In post sections each highlight is an
+    event (highlighter + a quick card bump); gaps over 2.2 s get an extra bump. Bumps stay inside the 60 px margin."""
+    n = 0
+    for s in secs:
+        if s["type"] != "post": continue
+        hs = sorted((word_t(words, h["at"], [h["line"]] if "line" in h else s["lines"]) - LEAD, h["text"]) for h in s["highlights"])
+        s["hl_times"] = hs
+        prev, bumps, first = s["t0"], [], (n == 0)
+        for nxt in [t for t, _ in hs] + [s["t1"]]:
+            lim = 0.9 if first else 2.2
+            while nxt - prev > lim:
+                prev += 0.7 if first else 2.0; bumps.append(prev); first = False; lim = 2.2
+            if nxt < s["t1"]: bumps.append(nxt)
+            prev = nxt; first = False
+        s["bumps"] = sorted(bumps); n += 1
+
+
 # ---------- 3. timeline ----------
 def word_t(words, key, lines_):
     for x in words:
@@ -144,11 +204,13 @@ Style: Head,Inter Display ExtraBold,64,&H00A0A0A0,&H00A0A0A0,&H00000000,&H000000
 Style: Big,Inter Display ExtraBold,104,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,5,60,60,0,1
 Style: Mid,Inter Display ExtraBold,84,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,5,60,60,0,1
 Style: Small,Inter,52,&H00B0B0B0,&H00B0B0B0,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,60,60,0,1
+Style: Hook,Inter Display Black,104,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,5,50,50,0,1
 Style: Huge,Inter Display ExtraBold,150,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,5,40,40,0,1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 WHT = "{\\c&HFFFFFF&}"
+HOOK_Y = 1110
 POP = "{\\fscx135\\fscy135\\t(0,140,\\fscx100\\fscy100)}"
 
 
@@ -168,6 +230,15 @@ def ass_step(brief, words, secs, posts, D, path):
         pop = "{\\fscx112\\fscy112\\t(0,90,\\fscx100\\fscy100)}" if j == 0 else ""
         ev.append(f"Dialogue: 5,{ts(st)},{ts(en)},Cap,,0,0,0,,{pop}" + " ".join((YEL + x[0] + WHT) if k == j else x[0] for k, x in enumerate(g)))
     ev.append(f"Dialogue: 6,{ts(0)},{ts(D)},Lbl,,0,0,0,,AI-generated voice")
+    if brief.get("hook"):   # big hook text on frame 1, under the first post, for the length of line 0
+        hk = brief["hook"]; nrm = lambda w: re.sub(r"[^a-z0-9]", "", w.lower())
+        src = {nrm(w) for w in brief["lines"][0].split()}
+        extra = [w for w in hk["display"].replace("|", " ").split() if nrm(w) not in src]
+        if extra: raise SystemExit(f"hook words {extra} are not in the first line; the hook must use the script's own words")
+        t_end = min(x[1] for x in words if x[3] == 1) - LEAD if len(brief["lines"]) > 1 else D
+        rows = ["{\\c" + acc + "}" + r + WHT if any(a in r.split() for a in hk.get("accent", [])) and len(r.split()) == 1 else
+                " ".join(("{\\c" + acc + "}" + w + WHT) if w in hk.get("accent", []) else w for w in r.split()) for r in hk["display"].split("|")]
+        ev.append(f"Dialogue: 4,{ts(0)},{ts(t_end)},Hook,,0,0,0,,{{\\fad(0,150)\\pos(540,{HOOK_Y})\\fscx112\\fscy112\\t(0,150,\\fscx100\\fscy100)}}" + "\\N".join(rows))
     used = []
     for s in secs:
         L = s["lines"]; a, b = s["t0"], s["t1"] - 0.05
@@ -187,7 +258,8 @@ def ass_step(brief, words, secs, posts, D, path):
                 ev.append(f"Dialogue: 4,{ts(word_t(words, s['big'][1], L) - LEAD)},{ts(b)},Big,,0,0,0,,{{\\pos(540,1010)\\c{acc}}}{POP}{s['big'][0]}")
         elif s["type"] == "end":
             ev.append(f"Dialogue: 4,{ts(a)},{ts(D)},Mid,,0,0,0,,{{\\fad(150,0)\\pos(540,640)}}{s['top']}")
-            ev.append(f"Dialogue: 4,{ts(a)},{ts(D)},Huge,,0,0,0,,{{\\pos(540,820)\\c{acc}}}{POP}{s['big']}")
+            t_big = max(a, [x for x in words if x[3] in L][-1][1] - LEAD)   # the big line lands on its last spoken word
+            ev.append(f"Dialogue: 4,{ts(t_big)},{ts(D)},Huge,,0,0,0,,{{\\pos(540,820)\\c{acc}}}{POP}{s['big']}")
             handles = " and ".join("@" + posts[i]["handle"] for i in sorted(set(used)))
             ev.append(f"Dialogue: 6,{ts(a)},{ts(D)},Src,,0,0,0,,Posts: {handles} on X")
     hdr = HDR.replace("Style: Cap,Inter Display ExtraBold,92,", f"Style: Cap,Inter Display ExtraBold,{STYLE['caption_size']},")
@@ -214,7 +286,8 @@ def audio_step(voice, words, secs, D, wd, limit_db=-2.0, music=None):
     post_secs = [s for s in secs if s["type"] == "post"]
     for n, s in enumerate(post_secs):
         if n > 0: cues.append(("whoosh-short.mp3", s["t0"] - 0.17, 0.30))
-        if n == 0 and s.get("highlight_at"): cues.append(("pop.mp3", word_t(words, s["highlight_at"], s["lines"]) - LEAD, 0.35))
+        late = [t for t, _ in s.get("hl_times", []) if t > 1.0]
+        if n == 0 and late: cues.append(("pop.mp3", late[0], 0.35))
     for s in secs:
         if s["type"] == "list": cues.append(("click-soft.mp3", word_t(words, s["items"][0][1], s["lines"]) - LEAD, 0.55))
         if s["type"] == "statement" and s.get("big"): cues.append(("impact-bass-1.mp3", word_t(words, s["big"][1], s["lines"]) - LEAD, 0.28))
@@ -244,20 +317,24 @@ def ss(x):
     x = min(1, max(0, x)); return x * x * (3 - 2 * x)
 
 
+def bump_shape(x):
+    return 0.0 if x < 0 else (x / 0.08 if x < 0.08 else max(0.0, 1 - (x - 0.08) / 0.27))
+
+
 def cards_frames(brief, words, secs, posts, D):
     post_secs = [s for s in secs if s["type"] == "post"]
     plan = []
     for n, s in enumerate(post_secs):
         fin = None if n == 0 else s["t0"] - 0.12
         fout = (post_secs[n + 1]["t0"] - 0.12) if n + 1 < len(post_secs) else s["t1"] - 0.2
-        tp = word_t(words, s["highlight_at"], s["lines"]) - LEAD if s.get("highlight_at") else 1e9
-        im = Image.open(posts[s["post"]]["png"]).convert("RGB"); b = posts[s["post"]]["box"]
-        hl = im
-        if b:
-            ov = Image.new("RGBA", im.size, (0, 0, 0, 0))
-            ImageDraw.Draw(ov).rectangle([b['x'] - 10, b['y'] - 5, b['x'] + b['w'] + 10, b['y'] + b['h'] + 5], fill=(255, 215, 0, 77))
-            hl = Image.alpha_composite(im.convert("RGBA"), ov).convert("RGB")
-        plan.append(dict(im=im, hl=hl, b=b, t0=(fin or 0), tp=tp, fin=fin, fout=fout, off=300 if n == 0 else 260))
+        im = Image.open(posts[s["post"]]["png"]).convert("RGB"); states = [im]; cur = im.convert("RGBA")
+        for _, text in s["hl_times"]:   # one image per number of highlights drawn so far
+            ov = Image.new("RGBA", im.size, (0, 0, 0, 0)); dr = ImageDraw.Draw(ov)
+            for r in posts[s["post"]]["boxes"][text]:
+                dr.rectangle([r['x'] - 10, r['y'] - 5, r['x'] + r['w'] + 10, r['y'] + r['h'] + 5], fill=(255, 215, 0, 77))
+            cur = Image.alpha_composite(cur, ov); states.append(cur.convert("RGB"))
+        plan.append(dict(states=states, hl=[t for t, _ in s["hl_times"]], bumps=s["bumps"], t0=(fin or 0), fin=fin, fout=fout,
+                         off=300 if n == 0 else 260))
     for f in range(int(round(D * FPS))):
         t = f / FPS; frame = Image.new("RGB", (W_, H_), BG)
         for c in plan:
@@ -265,12 +342,12 @@ def cards_frames(brief, words, secs, posts, D):
             a = ss((t - c["fin"]) / 0.25) if c["fin"] is not None else 1.0
             a *= 1 - ss((t - c["fout"]) / 0.25)
             if a <= 0: continue
-            im, b = c["im"], c["b"]; S = ss((t - c["tp"]) / 0.35)
-            z = min(ZMAX, (1 + 0.004 * max(0, t - c["t0"])) * (1 - S) + ZMAX * S)
+            im = c["states"][sum(1 for th in c["hl"] if th <= t)]
+            z = min(ZMAX, 1 + 0.0015 * max(0, t - c["t0"]) + 0.06 * max([bump_shape(t - tb) for tb in c["bumps"]] or [0]))
             w = int(round(BASE * z / 2)) * 2; h = int(round(im.height * w / im.width))
-            sc = (c["hl"] if t >= c["tp"] else im).resize((w, h), Image.LANCZOS)
-            fy = ((b['y'] + b['h'] / 2) if b else im.height / 2) * h / im.height
-            X = int(round((W_ - w) / 2)); yb = (H_ - h) / 2 - c["off"]; Y = int(round(yb * (1 - S) + (660 - fy) * S))
+            sc = im.resize((w, h), Image.LANCZOS)
+            cy = (H_ - im.height * BASE / im.width) / 2 - c["off"] + im.height * BASE / im.width / 2   # scale about the card's centre
+            X = int(round((W_ - w) / 2)); Y = int(round(cy - h / 2))
             if a >= 0.999: frame.paste(sc, (X, Y))
             else: frame.paste(Image.blend(frame.crop((X, Y, X + w, Y + h)), sc, a), (X, Y))
         yield frame.tobytes()
@@ -331,6 +408,35 @@ def checks(brief, out, ass, shot_end, rows=(130, 1300), dur_range=(25, 32), labe
     return ok, rep, TP
 
 
+def hook_gate(out, voice, voice_offset=0.0, text_rows=(930, 1290), skip_rows=((0, 110), (1300, 1490))):
+    """Check 5, the hook gate (rules from the free247editor research): speech starts within 0.15 s; hook text is on
+    frame 1; something changes on screen by 1.0 s; nothing sits still longer than 2.8 s. skip_rows are bands that do not
+    count as a visual change (the AI label, the word captions)."""
+    x = np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", "-i", voice, "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+                                     capture_output=True).stdout, np.float32)
+    win = x[:len(x) // 160 * 160].reshape(-1, 160); loud = np.where(np.sqrt((win ** 2).mean(1)) > 0.02)[0]
+    onset = voice_offset + (loud[0] / 100 if len(loud) else 99)
+    f0 = np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", "-i", out, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                                      capture_output=True).stdout, np.uint8).reshape(H_, W_)
+    text_px = int((f0[text_rows[0]:text_rows[1]] > 200).sum())
+    raw = np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", "-i", out, "-vf", "fps=10,scale=90:160,format=gray", "-f", "rawvideo", "-"],
+                                       capture_output=True).stdout, np.uint8).reshape(-1, 160, 90).astype(np.int16)
+    keep = np.ones(160, bool)
+    for r0, r1 in skip_rows: keep[r0 // 12:(r1 + 11) // 12] = False
+    frac = (np.abs(np.diff(raw[:, keep, :], axis=0)) > 10).mean(axis=(1, 2))
+    ev = [(i + 1) / 10 for i in np.where(frac > GATE_THR)[0]]
+    dur = len(raw) / 10; pts = [0.0] + ev + [dur]
+    gaps = [(round(b - a, 1), round(a, 1)) for a, b in zip(pts, pts[1:])]; worst = max(gaps)
+    first = ev[0] if ev else 99
+    c = onset <= 0.15 and text_px >= 3000 and first <= 1.0 and worst[0] <= 2.8
+    return c, [f"CHECK 5 hook gate: {'PASS' if c else 'FAIL'}",
+               f"  speech starts at {onset:.2f} s (need <= 0.15)  hook text on frame 1: {'yes' if text_px >= 3000 else 'NO'} ({text_px} bright px)",
+               f"  first visual change at {first:.1f} s (need <= 1.0)  longest still stretch {worst[0]} s from {worst[1]} s (need <= 2.8)  changes: {len(ev)} in {dur:.1f} s"]
+
+
+GATE_THR = 0.004
+
+
 def gemini_check(out, brief_path, args, rep):
     """Check 4 (paid, about $0.01): Gemini watches and listens. Skipped with --no-gemini."""
     if "--no-gemini" in args:
@@ -347,12 +453,15 @@ def main():
     brief = json.load(open(brief_path)); load_style(args)
     name = f"CODE_REEL_{brief['topic']}_{brief['date']}"
     out, ass_path = f"{wd}/{name}.mp4", f"{wd}/{name}.ass"
+    norm_sections(brief)
     posts = posts_step(brief, wd)
     if "--voice" in args:
         voice = args[args.index("--voice") + 1]; words = json.load(open(args[args.index("--words") + 1]))
     else:
         voice, words = voice_step(brief, wd)
+    voice, words = prep_voice(voice, words, wd)
     secs, D = timeline(brief, words, ffdur(voice))
+    plan_events(secs, words)
     music = args[args.index("--music") + 1] if "--music" in args else None
     ass_step(brief, words, secs, posts, D, ass_path)
     for limit in (-2.0, -2.5, -3.0):
@@ -367,6 +476,8 @@ def main():
         if TP < -1.0: break
         print(f"true peak {TP} dBTP, lowering the limiter and re-rendering")
     run(["ffmpeg", "-v", "error", "-y", "-i", out, "-vf", "fps=2,scale=216:-2,tile=8x8", "-frames:v", "1", f"{wd}/{name}-sheet-2fps.jpg"])
+    g_ok, g_rep = hook_gate(out, voice)
+    ok &= g_ok; rep += g_rep
     ok &= gemini_check(out, brief_path, args, rep)
     rep.insert(0, f"{name}.mp4  sound effects: {[c[0] for c in cues]}  style: {STYLE_INFO['path'] or 'defaults'} ({STYLE_INFO['rules']} rules)")
     open(f"{wd}/{name}-checks.txt", "w").write("\n".join(rep) + "\n")

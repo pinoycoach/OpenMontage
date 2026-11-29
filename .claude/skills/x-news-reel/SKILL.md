@@ -84,7 +84,18 @@ the last line holds. Same voice, loudness, limiter and checks (check 2 measures 
 one; check 3 holds the exact duration). Personal or political briefs and their images stay out of this public repo:
 keep them in the private repo or Drive.
 
-## The four checks (all must PASS before upload; paste the results with the upload)
+## Hook and pacing (X mode; brief like `examples/karenbench_hook_brief.json`)
+- `"hook": {"display": "HOW MUCH OF A|KAREN|IS YOUR AI?", "accent": ["KAREN"]}`: big text on frame 1 under the first
+  post, for the length of line 0. Every hook word must come from line 0 (the run stops otherwise): compress or
+  reorder the script's own words, never add a claim. For a different opening (the close question first, the
+  punchline first), add that line as line 0 of the script.
+- Post sections take `"highlights": [{"text": "Elon Musk", "at": "Elon", "line": 0}, ...]`: each is highlighted in the
+  screenshot when its word is spoken and stays on; the card bumps (up to 954 px wide, inside the 60 px rule) on each
+  one, and gaps over 2.2 s get an extra bump. The end card's big line lands on its last spoken word.
+- The voice is tightened automatically: speech starts by 0.06 s and pauses between lines are cut to 0.30 s (cuts in
+  the silent middle of each pause).
+
+## The five checks (all must PASS before upload; paste the results with the upload)
 1. **Words:** local speech-to-text (faster-whisper small.en) on the final file matches the script (letters identical
    or >= 97% similar; "Karen bench" for KarenBench is spacing only); no banned word in the audio or the captions.
 2. **Screenshots in frame:** a frame every 0.5 s through the post sections; every card >= 60 px inside both edges,
@@ -97,6 +108,10 @@ keep them in the private repo or Drive.
    `generativelanguage.googleapis.com`, header `x-goog-api-key`). It must hear the script word for word and find no
    audio or visual problem a viewer would notice. Its "sensitive" list (faces, logos, political content) is for Nap
    and Ben, not a FAIL. `--no-gemini` skips it (say so in the report).
+
+5. **Hook gate** (free): speech starts within 0.15 s; hook text is on frame 1; something changes on screen by 1.0 s;
+   nothing sits still longer than 2.8 s (the AI label and the word captions do not count as a change). Essay mode:
+   an opener with `seconds` over 0.15 fails it (the 29 Nov essay reel, voice at 1.8 s, would fail): use `"seconds": 0`.
 
 If a check fails: fix the input or the script and re-run. Never hand-edit the output.
 
