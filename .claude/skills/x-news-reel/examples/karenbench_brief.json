@@ -1,0 +1,26 @@
+{
+  "topic": "karenbench",
+  "date": "2026-11-29",
+  "posts": [
+    {"url": "https://x.com/elonmusk/status/2126787897961648383", "date_label": "28 Nov 2026", "highlight": "“KarenBench”"},
+    {"url": "https://x.com/demishassabis/status/2126802664591958209", "date_label": "28 Nov 2026", "highlight": "'hall monitor'"}
+  ],
+  "lines": [
+    "Elon Musk wants to measure how much of a Karen your AI is.",
+    "He posted it this week: a KarenBench for super intelligence.",
+    "Google DeepMind's Demis Hassabis replied: a 'hall monitor' AI to keep AI swarms in bounds.",
+    "What would you score? Refusals. Lectures. Moralizing. 'As an AI' disclaimers.",
+    "I run a business on AI agents. The refusal isn't the problem. The sermon is.",
+    "Would your AI pass KarenBench?"
+  ],
+  "banned": ["today", "yesterday", "tonight"],
+  "sections": [
+    {"type": "post", "post": 0, "lines": [0, 1], "highlight_at": "KarenBench"},
+    {"type": "post", "post": 1, "lines": [2], "highlight_at": "'hall"},
+    {"type": "list", "lines": [3], "title": "KARENBENCH",
+     "items": [["REFUSALS", "Refusals."], ["LECTURES", "Lectures."], ["MORALIZING", "Moralizing."], ["“AS AN AI…”", "'As"]]},
+    {"type": "statement", "lines": [4], "small": "I run a business on AI agents.",
+     "mid": ["The refusal isn't\\Nthe problem.", "refusal"], "big": ["The sermon is.", "sermon"]},
+    {"type": "end", "lines": [5], "top": "Would your AI pass", "big": "KarenBench?"}
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "topic": "essay-example",
+  "date": "2026-11-29",
+  "duration": 10.0,
+  "lines": ["Small charges are the expensive ones.", "Five pesos here. Twenty there.", "By the end of the month, a whole dinner. Gone."],
+  "display": ["Small charges are|the EXPENSIVE ones.", "Five pesos here.|Twenty there.", "By the end of the month,|a whole dinner.|GONE."],
+  "accent": [["EXPENSIVE"], [], ["GONE."]],
+  "hit": {"line": 2, "word": "GONE."},
+  "banned": ["today"]
+}
