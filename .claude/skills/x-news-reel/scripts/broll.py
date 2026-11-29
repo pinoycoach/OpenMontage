@@ -19,7 +19,10 @@ def search(q):
     if not key:
         raise SystemExit("PIXABAY_KEY is not set in this session (environment variables load when a session starts)")
     url = "https://pixabay.com/api/videos/?" + urllib.parse.urlencode({"key": key, "q": q, "per_page": 30, "safesearch": "true"})
-    return json.load(urllib.request.urlopen(url, timeout=60)).get("hits", [])
+    # curl, not urllib: Pixabay answers 403 to Python's default client
+    r = subprocess.run(["curl", "-sS", "-m", "60", url], capture_output=True, text=True)
+    try: return json.loads(r.stdout).get("hits", [])
+    except Exception: raise SystemExit("Pixabay search failed: " + (r.stdout or r.stderr)[:200])
 
 
 def pick(hits, seconds):
@@ -44,7 +47,7 @@ def main():
         raise SystemExit(f"no Pixabay clip for {q!r} that is long enough and big enough without upscaling; try another query")
     h, v, mode = got
     raw = f"{wd}/broll_{idx}_src.mp4"
-    urllib.request.urlretrieve(v["url"], raw)
+    subprocess.run(["curl", "-sS", "-L", "-m", "300", "-o", raw, v["url"]], check=True)
     vf = ("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920" if mode == "vertical"
           else f"scale=1080:-2,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color={BG}")
     out = f"{wd}/broll_{idx}.mp4"
