@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""x-news-reel: brief.json -> checked 1080x1920 reel reacting to 1-2 real X posts.
+
+Usage:
+  python x_news_reel.py BRIEF.json WORKDIR [--voice FILE --words FILE]
+
+--voice/--words reuse an existing read (words = [[word, start, end, line_index], ...]) and skip the
+paid TTS call. Without them the script calls ElevenLabs once (key is injected by the session proxy).
+Writes WORKDIR/CODE_REEL_<topic>_<date>.mp4, a 2 fps sheet and a checks report; exits 1 if a check fails.
+"""
+import json, os, re, subprocess, sys, base64, urllib.request, difflib
+import numpy as np
+from PIL import Image, ImageDraw
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SFX = os.path.join(HERE, "../../../../.agents/skills/hyperframes-media/assets/sfx/")  # Pixabay licence, see CREDITS.md
+FPS, LEAD = 30, 2 / 30
+W_, H_ = 1080, 1920
+BG = (15, 20, 25)
+BASE, ZMAX = 900, 960 / 900          # 900 px wide, never wider than 960 (>= 60 px inside both edges)
+DEFAULT_VOICE = {"voice_id": "a2LRbFGZQYkV5Qc6kKql", "model": "eleven_multilingual_v2",
+                 "settings": {"stability": 0.5, "similarity_boost": 0.75, "style": 0.0,
+                              "use_speaker_boost": True, "speed": 1.0}}
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, check=True, **kw)
+
+
+def ffdur(f):
+    return float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f]))
+
+
+def tweet_id(url):
+    return re.search(r"status/(\d+)", url).group(1)
+
+
+# ---------- 1. posts: verify text, capture screenshots ----------
+def posts_step(brief, wd):
+    out = []
+    for k, p in enumerate(brief["posts"]):
+        tid = tweet_id(p["url"])
+        d = json.load(urllib.request.urlopen(f"https://api.fxtwitter.com/i/status/{tid}", timeout=30))["tweet"]
+        png, boxf = f"{wd}/post{k}.png", f"{wd}/post{k}_box.json"
+        run(["node", os.path.join(HERE, "shot.js"), tid, p.get("highlight", ""), png, boxf])
+        im = Image.open(png).convert("RGBA")
+        bg = Image.new("RGBA", im.size, BG + (255,)); bg.alpha_composite(im); bg.convert("RGB").save(png)
+        out.append({"png": png, "box": json.load(open(boxf)), "handle": d["author"]["screen_name"],
+                    "created_at": d["created_at"], "text": d["text"]})
+        print(f"post {k}: @{d['author']['screen_name']} {d['created_at']}: {d['text']!r}")
+    return out
+
+
+# ---------- 2. voice ----------
+def voice_step(brief, wd):
+    v = {**DEFAULT_VOICE, **brief.get("voice", {})}
+    lines = brief["lines"]; text = " ".join(lines)
+    body = {"text": text, "model_id": v["model"], "voice_settings": v["settings"]}
+    r = urllib.request.Request(f"https://api.elevenlabs.io/v1/text-to-speech/{v['voice_id']}/with-timestamps?output_format=mp3_44100_128",
+                               data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    resp = urllib.request.urlopen(r, timeout=180); d = json.load(resp)
+    print("ElevenLabs credits:", resp.headers.get("character-cost"))
+    open(f"{wd}/voice.mp3", "wb").write(base64.b64decode(d["audio_base64"]))
+    cs, ce = d["alignment"]["character_start_times_seconds"], d["alignment"]["character_end_times_seconds"]
+    words, pos = [], 0
+    for li, l in enumerate(lines):
+        for x in l.split():
+            i = text.index(x, pos); j = i + len(x) - 1; pos = j + 1
+            words.append([x, cs[i], ce[j], li])
+    json.dump(words, open(f"{wd}/words.json", "w"))
+    return f"{wd}/voice.mp3", words
+
+
+# ---------- 3. timeline ----------
+def word_t(words, key, lines_):
+    for x in words:
+        if x[3] in lines_ and (x[0] == key or x[0].strip("'\".,:;?!“”‘’") == key.strip("'\".,:;?!“”‘’")):
+            return x[1]
+    raise SystemExit(f"word {key!r} not found in lines {lines_}")
+
+
+def timeline(brief, words, aud):
+    secs = brief["sections"]
+    for s in secs:
+        s["t0"] = min(x[1] for x in words if x[3] == s["lines"][0])
+    secs[0]["t0"] = 0.0
+    D = round(aud + 0.9, 2)
+    for i, s in enumerate(secs):
+        s["t1"] = secs[i + 1]["t0"] if i + 1 < len(secs) else D
+    return secs, D
+
+
+# ---------- 4. captions + cards (ASS) ----------
+HDR = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Cap,Inter Display ExtraBold,92,&H00FFFFFF,&H00FFFFFF,&H14000000,&H14000000,1,0,0,0,100,100,0,0,3,20,0,2,60,60,470,1
+Style: Lbl,Inter,34,&H00FFFFFF,&H00FFFFFF,&H66000000,&H66000000,0,0,0,0,100,100,0,0,3,9,0,7,42,42,54,1
+Style: Src,Inter,34,&H00B0B0B0,&H00B0B0B0,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,60,60,150,1
+Style: Head,Inter Display ExtraBold,64,&H00A0A0A0,&H00A0A0A0,&H00000000,&H00000000,1,0,0,0,100,100,6,0,1,0,0,5,60,60,0,1
+Style: Big,Inter Display ExtraBold,104,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,5,60,60,0,1
+Style: Mid,Inter Display ExtraBold,84,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,5,60,60,0,1
+Style: Small,Inter,52,&H00B0B0B0,&H00B0B0B0,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,60,60,0,1
+Style: Huge,Inter Display ExtraBold,150,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,5,40,40,0,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+YEL, WHT = "{\\c&H00D7FF&}", "{\\c&HFFFFFF&}"
+POP = "{\\fscx135\\fscy135\\t(0,140,\\fscx100\\fscy100)}"
+
+
+def ts(t):
+    t = max(0, t); return f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{t % 60:05.2f}"
+
+
+def ass_step(brief, words, secs, posts, D, path):
+    ev = []
+    groups = []
+    for i in range(len(brief["lines"])):
+        lw = [x for x in words if x[3] == i]; groups += [lw[k:k + 3] for k in range(0, len(lw), 3)]
+    flat = [(g, j) for g in groups for j in range(len(g))]
+    for n, (g, j) in enumerate(flat):
+        st = 0 if n == 0 else g[j][1] - LEAD
+        en = (flat[n + 1][0][flat[n + 1][1]][1] - LEAD) if n + 1 < len(flat) else D
+        pop = "{\\fscx112\\fscy112\\t(0,90,\\fscx100\\fscy100)}" if j == 0 else ""
+        ev.append(f"Dialogue: 5,{ts(st)},{ts(en)},Cap,,0,0,0,,{pop}" + " ".join((YEL + x[0] + WHT) if k == j else x[0] for k, x in enumerate(g)))
+    ev.append(f"Dialogue: 6,{ts(0)},{ts(D)},Lbl,,0,0,0,,AI-generated voice")
+    used = []
+    for s in secs:
+        L = s["lines"]; a, b = s["t0"], s["t1"] - 0.05
+        if s["type"] == "post":
+            p = brief["posts"][s["post"]]; used.append(s["post"])
+            ev.append(f"Dialogue: 6,{ts(a)},{ts(b)},Src,,0,0,0,,Source: @{posts[s['post']]['handle']} on X, {p['date_label']}")
+        elif s["type"] == "list":
+            ev.append(f"Dialogue: 4,{ts(a - 0.2)},{ts(b)},Head,,0,0,0,,{{\\fad(200,0)\\pos(540,470)}}{s['title']}")
+            for k, (lab, key) in enumerate(s["items"]):
+                ev.append(f"Dialogue: 4,{ts(word_t(words, key, L) - LEAD)},{ts(b)},Big,,0,0,0,,{{\\pos(540,{690 + k * 150})}}{POP}{lab}")
+        elif s["type"] == "statement":
+            if s.get("small"):
+                ev.append(f"Dialogue: 4,{ts(a)},{ts(b)},Small,,0,0,0,,{{\\fad(150,0)\\pos(540,560)}}{s['small']}")
+            if s.get("mid"):
+                ev.append(f"Dialogue: 4,{ts(word_t(words, s['mid'][1], L) - LEAD)},{ts(b)},Mid,,0,0,0,,{{\\pos(540,760)}}{POP}{s['mid'][0]}")
+            if s.get("big"):
+                ev.append(f"Dialogue: 4,{ts(word_t(words, s['big'][1], L) - LEAD)},{ts(b)},Big,,0,0,0,,{{\\pos(540,1010)\\c&H00D7FF&}}{POP}{s['big'][0]}")
+        elif s["type"] == "end":
+            ev.append(f"Dialogue: 4,{ts(a)},{ts(D)},Mid,,0,0,0,,{{\\fad(150,0)\\pos(540,640)}}{s['top']}")
+            ev.append(f"Dialogue: 4,{ts(a)},{ts(D)},Huge,,0,0,0,,{{\\pos(540,820)\\c&H00D7FF&}}{POP}{s['big']}")
+            handles = " and ".join("@" + posts[i]["handle"] for i in sorted(set(used)))
+            ev.append(f"Dialogue: 6,{ts(a)},{ts(D)},Src,,0,0,0,,Posts: {handles} on X")
+    open(path, "w").write(HDR + "\n".join(ev) + "\n")
+
+
+# ---------- 5. audio: voice + up to 4 event sound effects, loudness, peak ----------
+def audio_step(voice, words, secs, D, wd, limit_db=-2.0):
+    cues = []
+    post_secs = [s for s in secs if s["type"] == "post"]
+    for n, s in enumerate(post_secs):
+        if n > 0: cues.append(("whoosh-short.mp3", s["t0"] - 0.17, 0.30))
+        if n == 0 and s.get("highlight_at"): cues.append(("pop.mp3", word_t(words, s["highlight_at"], s["lines"]) - LEAD, 0.35))
+    for s in secs:
+        if s["type"] == "list": cues.append(("click-soft.mp3", word_t(words, s["items"][0][1], s["lines"]) - LEAD, 0.55))
+        if s["type"] == "statement" and s.get("big"): cues.append(("impact-bass-1.mp3", word_t(words, s["big"][1], s["lines"]) - LEAD, 0.28))
+    cues = cues[:4]
+    ain = ["-i", voice]; fc = f"[0:a]aresample=48000,apad=whole_dur={D}[v0];"; labs = "[v0]"
+    for k, (f, t, vol) in enumerate(cues):
+        ain += ["-i", SFX + f]; ms = int(max(0, t) * 1000)
+        fc += f"[{k + 1}:a]aresample=48000,adelay={ms}|{ms},volume={vol}[s{k}];"; labs += f"[s{k}]"
+    fc += f"{labs}amix=inputs={len(cues) + 1}:normalize=0:duration=first,atrim=0:{D},afade=t=out:st={D - 0.8}:d=0.8[a]"
+    run(["ffmpeg", "-y", "-v", "error", *ain, "-filter_complex", fc, "-map", "[a]", "-ac", "2", f"{wd}/mix.wav"])
+    m = subprocess.run(["ffmpeg", "-i", f"{wd}/mix.wav", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
+                       capture_output=True, text=True).stderr
+    j = json.loads(m[m.rindex("{"):m.rindex("}") + 1])
+    lim = 10 ** (limit_db / 20)
+    af = (f"loudnorm=I=-14:TP=-1.5:LRA=11:measured_I={j['input_i']}:measured_TP={j['input_tp']}:measured_LRA={j['input_lra']}:"
+          f"measured_thresh={j['input_thresh']}:offset={j['target_offset']}:linear=true,alimiter=limit={lim:.3f}:level=false,aresample=48000")
+    run(["ffmpeg", "-y", "-v", "error", "-i", f"{wd}/mix.wav", "-af", af, f"{wd}/master.wav"])
+    return cues
+
+
+# ---------- 6. card layer (post screenshots), rendered frame by frame ----------
+def ss(x):
+    x = min(1, max(0, x)); return x * x * (3 - 2 * x)
+
+
+def cards_frames(brief, words, secs, posts, D):
+    post_secs = [s for s in secs if s["type"] == "post"]
+    plan = []
+    for n, s in enumerate(post_secs):
+        fin = None if n == 0 else s["t0"] - 0.12
+        fout = (post_secs[n + 1]["t0"] - 0.12) if n + 1 < len(post_secs) else s["t1"] - 0.2
+        tp = word_t(words, s["highlight_at"], s["lines"]) - LEAD if s.get("highlight_at") else 1e9
+        im = Image.open(posts[s["post"]]["png"]).convert("RGB"); b = posts[s["post"]]["box"]
+        hl = im
+        if b:
+            ov = Image.new("RGBA", im.size, (0, 0, 0, 0))
+            ImageDraw.Draw(ov).rectangle([b['x'] - 10, b['y'] - 5, b['x'] + b['w'] + 10, b['y'] + b['h'] + 5], fill=(255, 215, 0, 77))
+            hl = Image.alpha_composite(im.convert("RGBA"), ov).convert("RGB")
+        plan.append(dict(im=im, hl=hl, b=b, t0=(fin or 0), tp=tp, fin=fin, fout=fout, off=300 if n == 0 else 260))
+    for f in range(int(round(D * FPS))):
+        t = f / FPS; frame = Image.new("RGB", (W_, H_), BG)
+        for c in plan:
+            if c["fin"] is not None and t < c["fin"]: continue
+            a = ss((t - c["fin"]) / 0.25) if c["fin"] is not None else 1.0
+            a *= 1 - ss((t - c["fout"]) / 0.25)
+            if a <= 0: continue
+            im, b = c["im"], c["b"]; S = ss((t - c["tp"]) / 0.35)
+            z = min(ZMAX, (1 + 0.004 * max(0, t - c["t0"])) * (1 - S) + ZMAX * S)
+            w = int(round(BASE * z / 2)) * 2; h = int(round(im.height * w / im.width))
+            sc = (c["hl"] if t >= c["tp"] else im).resize((w, h), Image.LANCZOS)
+            fy = ((b['y'] + b['h'] / 2) if b else im.height / 2) * h / im.height
+            X = int(round((W_ - w) / 2)); yb = (H_ - h) / 2 - c["off"]; Y = int(round(yb * (1 - S) + (660 - fy) * S))
+            if a >= 0.999: frame.paste(sc, (X, Y))
+            else: frame.paste(Image.blend(frame.crop((X, Y, X + w, Y + h)), sc, a), (X, Y))
+        yield frame.tobytes()
+
+
+# ---------- 7. checks ----------
+def checks(brief, out, ass, secs, D):
+    rep, ok = [], True
+    from faster_whisper import WhisperModel
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", out, "-ac", "1", "-ar", "16000", "-f", "f32le", "-"], capture_output=True).stdout
+    segs, _ = WhisperModel("small.en", device="cpu", compute_type="int8").transcribe(np.frombuffer(raw, np.float32), beam_size=5)
+    heard = " ".join(s.text.strip() for s in segs)
+    norm = lambda s: re.sub(r"[^a-z0-9 ]", "", s.lower().replace("-", " ").replace("'", "")).split()
+    a, b = norm(" ".join(brief["lines"])), norm(heard)
+    diffs = [d for d in difflib.ndiff(a, b) if d[0] in "+-"]
+    same_letters = "".join(a) == "".join(b)
+    ratio = difflib.SequenceMatcher(None, "".join(a), "".join(b)).ratio()
+    banned_audio = [w for w in brief.get("banned", []) if w.lower() in " ".join(b)]
+    cap_text = ass.lower(); banned_caps = [w for w in brief.get("banned", []) if w.lower() in cap_text]
+    c1 = (same_letters or ratio >= 0.97) and not banned_audio and not banned_caps
+    rep += [f"CHECK 1 words: {'PASS' if c1 else 'FAIL'}", f"  heard: {heard}",
+            f"  word diffs (spelling/spacing only if letters match): {diffs}  letters identical: {same_letters}  similarity: {ratio:.3f}",
+            f"  banned words in audio: {banned_audio or 'none'}  in captions: {banned_caps or 'none'}"]
+    ok &= c1
+    margins = []
+    t, end = 0.0, max(s["t1"] for s in secs if s["type"] == "post")
+    while t < end:
+        fr = np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", out, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                                          capture_output=True).stdout, np.uint8).reshape(H_, W_, 3).astype(int)
+        reg = fr[130:1300]
+        cols = np.where((np.abs(reg - np.array(BG)).sum(2) > 12).sum(0) > 40)[0]
+        txt = np.where((reg.mean(2) > 150).sum(0) > 0)[0]
+        if len(cols): margins.append((round(t, 1), cols.min(), W_ - 1 - cols.max(), txt.min() if len(txt) else 999, W_ - 1 - txt.max() if len(txt) else 999))
+        t += 0.5
+    bad = [m for m in margins if m[1] < 60 or m[2] < 60]
+    c2 = not bad and margins
+    rep += [f"CHECK 2 screenshots in frame: {'PASS' if c2 else 'FAIL'}  ({len(margins)} frames every 0.5 s)",
+            f"  min card margin L/R: {min(m[1] for m in margins)}/{min(m[2] for m in margins)} px (need >= 60)  min text margin L/R: {min(m[3] for m in margins)}/{min(m[4] for m in margins)} px",
+            f"  frames under 60 px: {bad or 'none'}"]
+    ok &= bool(c2)
+    pr = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,width,height,r_frame_rate:format=duration", "-of", "json", out]))
+    vs = [s for s in pr["streams"] if s["codec_type"] == "video"][0]; dur = float(pr["format"]["duration"])
+    eb = subprocess.run(["ffmpeg", "-i", out, "-af", "ebur128=peak=true", "-f", "null", "-"], capture_output=True, text=True).stderr
+    I = float(re.findall(r"I:\s+(-?[\d.]+) LUFS", eb)[-1]); TP = float(re.findall(r"Peak:\s+(-?[\d.]+) dBFS", eb)[-1])
+    ys = [float(l.split("=")[1]) for l in subprocess.run(["ffmpeg", "-i", out, "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-", "-an", "-f", "null", "-"],
+                                                          capture_output=True, text=True).stdout.splitlines() if "YAVG" in l]
+    c3 = (vs["width"], vs["height"]) == (1080, 1920) and vs["r_frame_rate"] == "30/1" and 20 <= dur <= 59 and -15 <= I <= -13 and TP < -1.0 and min(ys) >= 8
+    rep += [f"CHECK 3 file: {'PASS' if c3 else 'FAIL'}",
+            f"  {vs['width']}x{vs['height']} {vs['r_frame_rate']} fps, {dur:.2f} s (recipe 25-32 s{'' if 25 <= dur <= 32 else ': OUTSIDE, flag to Ben'}), "
+            f"loudness {I} LUFS, true peak {TP} dBTP (need < -1), frame 1 luma {ys[0]:.1f}, darkest frame {min(ys):.1f} (need >= 8)"]
+    ok &= c3
+    return ok, rep, TP
+
+
+def main():
+    brief_path, wd = sys.argv[1], sys.argv[2]
+    args = sys.argv[3:]
+    os.makedirs(wd, exist_ok=True)
+    brief = json.load(open(brief_path))
+    name = f"CODE_REEL_{brief['topic']}_{brief['date']}"
+    out, ass_path = f"{wd}/{name}.mp4", f"{wd}/{name}.ass"
+    posts = posts_step(brief, wd)
+    if "--voice" in args:
+        voice = args[args.index("--voice") + 1]; words = json.load(open(args[args.index("--words") + 1]))
+    else:
+        voice, words = voice_step(brief, wd)
+    secs, D = timeline(brief, words, ffdur(voice))
+    ass_step(brief, words, secs, posts, D, ass_path)
+    for limit in (-2.0, -2.5, -3.0):
+        cues = audio_step(voice, words, secs, D, wd, limit)
+        enc = subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W_}x{H_}", "-r", str(FPS), "-i", "-",
+                                "-i", f"{wd}/master.wav", "-filter_complex", f"[0:v]subtitles={ass_path}:fontsdir=/usr/share/fonts,format=yuv420p[v]",
+                                "-map", "[v]", "-map", "1:a", "-t", str(D), "-c:v", "libx264", "-preset", "slow", "-crf", "20",
+                                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out], stdin=subprocess.PIPE)
+        for fb in cards_frames(brief, words, secs, posts, D): enc.stdin.write(fb)
+        enc.stdin.close(); enc.wait()
+        ok, rep, TP = checks(brief, out, open(ass_path).read(), secs, D)
+        if TP < -1.0: break
+        print(f"true peak {TP} dBTP, lowering the limiter and re-rendering")
+    run(["ffmpeg", "-v", "error", "-y", "-i", out, "-vf", "fps=2,scale=216:-2,tile=8x8", "-frames:v", "1", f"{wd}/{name}-sheet-2fps.jpg"])
+    rep.insert(0, f"{name}.mp4  sound effects: {[c[0] for c in cues]}")
+    open(f"{wd}/{name}-checks.txt", "w").write("\n".join(rep) + "\n")
+    print("\n".join(rep))
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

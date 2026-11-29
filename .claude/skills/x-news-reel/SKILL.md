@@ -1,0 +1,66 @@
+---
+name: x-news-reel
+description: Make a checked 9:16 reel that reacts to 1-2 real X posts (screenshots + Nap's Resibo voice + word captions + kinetic text + end question), proven on KarenBench v3. Use when Ben or Nap sends a short brief with post links and a script.
+---
+
+# x-news-reel
+
+Proven on `CODE_REEL_karenbench_v3_2026-11-29.mp4` (posted by Nap on X, 29 Nov 2026). Source handover:
+`BEN_HANDOVER_x-reel-skill_2026-11-29.md` in KGL DELIVERIES.
+
+## Input: Ben's brief -> `brief.json`
+Ben sends 1-2 X post links, a script (hook, 4-6 lines, close question) and the date wording. Turn it into a
+`brief.json` like `examples/karenbench_brief.json`:
+- `posts`: url, `date_label` ("28 Nov 2026"), `highlight` (exact text in the post to highlight, as it appears, quotes included).
+- `lines`: the script, one entry per spoken line, word for word.
+- `banned`: words that must not be heard or captioned (always include "today", "yesterday", "tonight": relative
+  dates only if still true when watched, e.g. "this week").
+- `sections`, in order, each with the `lines` it covers:
+  - `post` (1-2 of these, first): `post` index, `highlight_at` = the spoken word when the highlight and punch-in land.
+  - `list`: `title` + `items` [[ON-SCREEN TEXT, spoken word that triggers it], ...] (bold kinetic list).
+  - `statement`: optional `small` line, `mid` [text, trigger word], `big` [text, trigger word] (yellow).
+  - `end`: `top` line + `big` close question (yellow); credits line for all posts is added automatically.
+
+## Run
+```bash
+python .claude/skills/x-news-reel/scripts/x_news_reel.py brief.json <workdir>
+```
+1. Verifies each post's text, handle and time through the public fxtwitter API, then captures the real post from
+   X's own embed at 3x (dark theme, transparent corners), with the highlight's position.
+2. Reads the whole script once in the default voice (see OpenMontage CLAUDE.md: Resibo on ElevenLabs,
+   `a2LRbFGZQYkV5Qc6kKql`, multilingual v2, stability 0.5, similarity 0.75, style 0, speed 1.0, no processing).
+   **Paid call: show the cost first** (about 0.4 credits a character on Nap's plan; KarenBench was 157 for 392).
+   `--voice FILE --words FILE` reuses an existing read for $0.
+3. Builds: frame 1 = first post (no fade-in); posts 900 px wide, centred, gentle push, punch-in capped at 960 px
+   (always >= 60 px inside both edges) with a yellow highlighter on the key words; 0.25 s crossfades; word-by-word
+   captions 2 frames early, 3 words a box, yellow on the spoken word; "Source: @handle on X, <date>" under each post;
+   "AI-generated voice" label top-left; up to 4 Pixabay sound effects tied to visible events (highlight pop, whoosh on
+   the second post, click on the first list item, low hit on the statement's big line); two-pass linear loudness to
+   -14 LUFS, limiter, AAC 192k (160k overshoots true peak by about 3 dB); 0.8 s end fade.
+4. Runs the three checks and writes `<name>-checks.txt` and `<name>-sheet-2fps.jpg`. Exit code 1 = a check failed.
+
+## The three checks (all must PASS before upload; paste the results with the upload)
+1. **Words:** local speech-to-text (faster-whisper small.en) on the final file matches the script (letters identical
+   or >= 97% similar; "Karen bench" for KarenBench is spacing only); no banned word in the audio or the captions.
+2. **Screenshots in frame:** a frame every 0.5 s through the post sections; every card >= 60 px inside both edges,
+   so the first and last letter of every line is visible.
+3. **File:** 1080x1920, 30 fps, 25-32 s (flag to Ben if outside), -14 LUFS +-1, true peak < -1 dBTP, no frame darker
+   than luma 8, frame 1 is the picture.
+
+If a check fails: fix the input or the script and re-run. Never hand-edit the output.
+
+## Then
+- Look at the 2 fps sheet yourself (faces beyond profile photos, anything cut off, captions over the card).
+- Upload `CODE_REEL_<topic>_<YYYY-MM-DD>.mp4` (and a thumbnail frame of the highlight) to KGL DELIVERIES (folder
+  `1xrrNwBztvx0bBsOgvitvHChG9c0rlPBL`) through the Google Drive connector; log DONE with files and cost.
+- Not checked by this skill: how it sounds (nobody listens). Say so; Ben QAs before Nap posts.
+
+## Limits
+No real person's voice or likeness beyond their public post screenshot with credit. No politics. No AI images of
+Jesus, Mary or the saints. Never upscale. No posting: Nap posts. Spend: ElevenLabs credits only unless Ben or Nap
+okay more. Stop by 8 PM PHT.
+
+## Needs in the session
+Node + Playwright (pre-installed in cloud sessions), ffmpeg with libass, Python with numpy, Pillow,
+`faster-whisper` (`pip install faster-whisper`), the Inter fonts, and the ElevenLabs key saved for
+`api.elevenlabs.io` in the environment's network secrets.
