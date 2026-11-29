@@ -2,7 +2,7 @@
 """x-news-reel: brief.json -> checked 1080x1920 reel reacting to 1-2 real X posts.
 
 Usage:
-  python x_news_reel.py BRIEF.json WORKDIR [--voice FILE --words FILE] [--no-gemini]
+  python x_news_reel.py BRIEF.json WORKDIR [--voice FILE --words FILE] [--music BED.wav] [--no-gemini]
 
 --voice/--words reuse an existing read (words = [[word, start, end, line_index], ...]) and skip the
 paid TTS call. Without them the script reads the script once with Inworld "nap bass" (default) or ElevenLabs Resibo
@@ -175,8 +175,22 @@ def ass_step(brief, words, secs, posts, D, path):
     open(path, "w").write(HDR + "\n".join(ev) + "\n")
 
 
+def lufs(f):
+    eb = subprocess.run(["ffmpeg", "-i", f, "-af", "ebur128", "-f", "null", "-"], capture_output=True, text=True).stderr
+    return float(re.findall(r"I:\s+(-?[\d.]+) LUFS", eb)[-1])
+
+
+def music_chain(music, voice, D, idx, vlab):
+    """Bed from Lyria (or any licensed track): starts on frame 1, about 12 dB under the voice after a gentle sidechain
+    duck (measured on KarenBench: 7 dB pre-duck gives ~12 dB under), 1.0 s fade-out ending with the video. Returns (inputs, filtergraph, voice label, bed label)."""
+    g = (lufs(voice) - 7) - lufs(music)
+    fc = (f"[{idx}:a]aresample=48000,atrim=0:{D},asetpts=N/SR/TB,volume={g:.2f}dB,afade=t=out:st={D - 1.0}:d=1.0[bedraw];"
+          f"{vlab}asplit[vmix][vkey];[bedraw][vkey]sidechaincompress=threshold=0.08:ratio=2:attack=15:release=300[bed];")
+    return ["-i", music], fc, "[vmix]", "[bed]"
+
+
 # ---------- 5. audio: voice + up to 4 event sound effects, loudness, peak ----------
-def audio_step(voice, words, secs, D, wd, limit_db=-2.0):
+def audio_step(voice, words, secs, D, wd, limit_db=-2.0, music=None):
     cues = []
     post_secs = [s for s in secs if s["type"] == "post"]
     for n, s in enumerate(post_secs):
@@ -190,7 +204,11 @@ def audio_step(voice, words, secs, D, wd, limit_db=-2.0):
     for k, (f, t, vol) in enumerate(cues):
         ain += ["-i", SFX + f]; ms = int(max(0, t) * 1000)
         fc += f"[{k + 1}:a]aresample=48000,adelay={ms}|{ms},volume={vol}[s{k}];"; labs += f"[s{k}]"
-    fc += f"{labs}amix=inputs={len(cues) + 1}:normalize=0:duration=first,atrim=0:{D},afade=t=out:st={D - 0.8}:d=0.8[a]"
+    n_in, fade = len(cues) + 1, 0.8
+    if music:
+        mi, mf, vl, bl = music_chain(music, voice, D, len(cues) + 1, "[v0]")
+        ain += mi; fc += mf; labs = labs.replace("[v0]", vl) + bl; n_in += 1; fade = 1.0
+    fc += f"{labs}amix=inputs={n_in}:normalize=0:duration=first,atrim=0:{D},afade=t=out:st={D - fade}:d={fade}[a]"
     run(["ffmpeg", "-y", "-v", "error", *ain, "-filter_complex", fc, "-map", "[a]", "-ac", "2", f"{wd}/mix.wav"])
     m = subprocess.run(["ffmpeg", "-i", f"{wd}/mix.wav", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
                        capture_output=True, text=True).stderr
@@ -314,9 +332,10 @@ def main():
     else:
         voice, words = voice_step(brief, wd)
     secs, D = timeline(brief, words, ffdur(voice))
+    music = args[args.index("--music") + 1] if "--music" in args else None
     ass_step(brief, words, secs, posts, D, ass_path)
     for limit in (-2.0, -2.5, -3.0):
-        cues = audio_step(voice, words, secs, D, wd, limit)
+        cues = audio_step(voice, words, secs, D, wd, limit, music=music)
         enc = subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W_}x{H_}", "-r", str(FPS), "-i", "-",
                                 "-i", f"{wd}/master.wav", "-filter_complex", f"[0:v]subtitles={ass_path}:fontsdir=/usr/share/fonts,format=yuv420p[v]",
                                 "-map", "[v]", "-map", "1:a", "-t", str(D), "-c:v", "libx264", "-preset", "slow", "-crf", "20",

@@ -2,7 +2,7 @@
 """Essay mode: a short line of Nap's text as kinetic slam-text over an optional opener screenshot.
 
 Usage:
-  python essay_reel.py BRIEF.json WORKDIR [--voice FILE --words FILE] [--no-gemini]
+  python essay_reel.py BRIEF.json WORKDIR [--voice FILE --words FILE] [--music BED.wav] [--no-gemini]
 
 Brief (see examples/essay_forgive_brief.json): lines (spoken, word for word), display (one per line, "|" = row
 break, same words as the line, may change case), accent (words shown yellow), optional opener {image, credit,
@@ -11,7 +11,7 @@ Same voice, loudness and checks as x_news_reel.py.
 """
 import json, os, subprocess, sys
 from PIL import Image, ImageEnhance
-from x_news_reel import voice_step, checks, gemini_check, ts, ffdur, run, SFX, BG, LEAD, FPS, W_, H_
+from x_news_reel import voice_step, checks, gemini_check, music_chain, ts, ffdur, run, SFX, BG, LEAD, FPS, W_, H_
 
 HDR = """[Script Info]
 ScriptType: v4.00+
@@ -83,7 +83,12 @@ def main():
     for k, (f, t, vol) in enumerate(cues):
         ain += ["-i", SFX + f]; ms = int(max(0, t) * 1000)
         fc += f"[{k + 1}:a]aresample=48000,adelay={ms}|{ms},volume={vol}[s{k}];"; labs += f"[s{k}]"
-    fc += f"{labs}amix=inputs={len(cues) + 1}:normalize=0:duration=first,atrim=0:{D},afade=t=out:st={D - 0.8}:d=0.8[a]"
+    n_in, fade = len(cues) + 1, 0.8
+    music = args[args.index("--music") + 1] if "--music" in args else None
+    if music:
+        mi, mf, vl, bl = music_chain(music, voice, D, len(cues) + 1, "[v]")
+        ain += mi; fc += mf; labs = labs.replace("[v]", vl, 1) + bl; n_in += 1; fade = 1.0
+    fc += f"{labs}amix=inputs={n_in}:normalize=0:duration=first,atrim=0:{D},afade=t=out:st={D - fade}:d={fade}[a]"
     run(["ffmpeg", "-y", "-v", "error", *ain, "-filter_complex", fc, "-map", "[a]", "-ac", "2", f"{wd}/mix.wav"])
     m = subprocess.run(["ffmpeg", "-i", f"{wd}/mix.wav", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
                        capture_output=True, text=True).stderr

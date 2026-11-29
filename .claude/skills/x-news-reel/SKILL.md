@@ -40,6 +40,16 @@ python .claude/skills/x-news-reel/scripts/x_news_reel.py brief.json <workdir>
    -14 LUFS, limiter, AAC 192k (160k overshoots true peak by about 3 dB); 0.8 s end fade.
 4. Runs the three checks and writes `<name>-checks.txt` and `<name>-sheet-2fps.jpg`. Exit code 1 = a check failed.
 
+## Music bed (optional, both modes)
+```bash
+python .claude/skills/x-news-reel/scripts/music.py bed.wav news      # or: essay, or your own prompt
+```
+Lyria 3.5 on the Gemini API: **$0.08 a song, show the cost first**; a blocked prompt ("recitation") is not charged, so
+reword it (describe the feel, not a genre of existing music). Then add `--music bed.wav` to either mode: the bed starts
+on frame 1, sits about 12 dB under the voice after a gentle sidechain duck, and fades out over 1.0 s with the video.
+Lyria terms: commercial use of the song is not addressed and every song carries an inaudible SynthID watermark; tell
+Nap before a reel with Lyria music is monetised.
+
 ## Essay mode
 ```bash
 python .claude/skills/x-news-reel/scripts/essay_reel.py brief.json <workdir>
