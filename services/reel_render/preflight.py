@@ -13,6 +13,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from faces import find_faces
+
 BLACK_LUMA = 8          # a frame darker than this (mean, 0-255) counts as black
 FADE_IN_SECONDS = 0.0   # no fade-in any more: frame 1 must be a picture (renderer PR #23)
 HOOK_TEXT_SECONDS = 0.5  # short-form rule: text on screen within half a second
@@ -124,13 +126,11 @@ def caption_box(frame: np.ndarray) -> dict | None:
 
 
 def faces_at(frames: list[np.ndarray], fps: float) -> list[float]:
-    """Times (s) of sampled frames where a frontal face is detected: candidates to check by eye."""
-    det = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    """Times (s) of sampled frames where a face is detected: candidates to check by eye."""
     hits = []
     step = max(1, int(fps / 2))
     for i in range(0, len(frames), step):
-        g = cv2.cvtColor(cv2.resize(frames[i], (540, 960)), cv2.COLOR_BGR2GRAY)
-        if len(det.detectMultiScale(g, 1.1, 6, minSize=(40, 40))):
+        if find_faces(cv2.resize(frames[i], (540, 960))):
             hits.append(round(i / fps, 2))
     return hits
 

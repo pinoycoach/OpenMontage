@@ -42,8 +42,9 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 try:  # imported as the package services.reel_render.app (tests, uvicorn from the repo root)
-    from . import finishing
+    from . import faces, finishing
 except ImportError:  # imported as a plain module beside this file (reels_from_scripts.py)
+    import faces
     import finishing
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1068,6 +1069,8 @@ def render_reel(req: RenderRequest, background: BackgroundTasks) -> StreamingRes
             raw, ext = decode_data_url(scene.image, "image/")
             path = job_dir / f"scene-{i + 1}{ext}"
             path.write_bytes(raw)
+            if not (scene.card or scene.cardClip):  # a card is laid out as it is
+                faces.crop_on_faces(path, 9 / 16 if req.aspectRatio == "9:16" else 16 / 9)
             image_paths.append(path)
 
         voice_path, voice_seconds = None, None
@@ -1316,7 +1319,6 @@ def face_center_x(clip: Path, duration: float, samples: int = 8) -> Optional[flo
         import cv2
     except ImportError:
         return None
-    cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
     centers = []
     with tempfile.TemporaryDirectory(prefix="faces-") as tmp:
         for i in range(samples):
@@ -1327,9 +1329,9 @@ def face_center_x(clip: Path, duration: float, samples: int = 8) -> Optional[flo
             img = cv2.imread(str(frame))
             if img is None:
                 continue
-            faces = cascade.detectMultiScale(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), 1.1, 5, minSize=(40, 40))
-            if len(faces):
-                x, _, w, _ = max(faces, key=lambda f: f[2] * f[3])
+            found = faces.find_faces(img)
+            if found:
+                x, _, w, _ = max(found, key=lambda f: f[2] * f[3])
                 centers.append((x + w / 2) / img.shape[1])
     if not centers:
         return None

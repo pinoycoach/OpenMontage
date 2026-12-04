@@ -21,6 +21,10 @@ RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r services/re
 # Download the speech model at build time so the first render doesn't wait for it.
 ENV HF_HOME=/models WHISPER_MODEL=base
 RUN /venv/bin/python -c "from faster_whisper import WhisperModel; WhisperModel('base', device='cpu', compute_type='int8'); WhisperModel('small', device='cpu', compute_type='int8')"
+# The YuNet face model (232 KB) for faces.py: crops stills onto faces and lists face frames in preflight.
+ENV YUNET_MODEL=/models/face_detection_yunet_2023mar.onnx
+RUN /venv/bin/python -c "import urllib.request; urllib.request.urlretrieve('https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx', '$YUNET_MODEL')" \
+    && echo "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4  $YUNET_MODEL" | sha256sum -c -
 
 COPY remotion-composer remotion-composer
 COPY services services
