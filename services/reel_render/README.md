@@ -130,9 +130,16 @@ gcloud run services update openmontage-render --region $REGION --update-secrets 
 fal bills about $0.02 per second of talking clip, charged to the fal account, not Google Cloud.
 
 Every fal job writes one JSON log line (`"event": "fal_job"`: model, seconds, estimated USD,
-`status` `ok`, `failed` or `cap`, and the day's estimated total). With `FAL_DAILY_CAP_USD` set, a
-job that would take the day's estimate (Manila date, counted per instance, reset when the instance
-restarts) past it isn't sent; the scene or background falls back as if fal had failed. `/render`
+`status` `ok`, `failed`, `cap` or `spend-check-failed`, and the day's estimated total). With
+`FAL_DAILY_CAP_USD` set, a job that would take the day's estimate (Manila date) past it isn't sent; the
+scene or background falls back as if fal had failed. Set `FAL_SPEND_BUCKET` (a Cloud Storage bucket the
+service account can read and write) so every instance counts one shared total (`fal-spend/<day>.json`),
+which also survives restarts; if that file can't be read, the job isn't sent. Without a bucket, each
+instance counts on its own and gets `FAL_DAILY_CAP_USD / FAL_MAX_INSTANCES` (default 3, the service's
+`--max-instances`), so the cap still holds across instances. A slow fal status check is retried until
+the job's deadline instead of giving up on the clip. `/render` plans its fal waits, render and finishing
+inside `REQUEST_TIMEOUT_SECONDS` (default 900, the service's `--timeout`), and answers `504` rather than
+being cut off. `/render`
 and `/dub/render` report failed or refused fal jobs in `X-Fal-Failures` (a count). The estimates are in
 `FAL_USD_PER_SECOND` and `FAL_STEMS_USD` in `app.py`; the fal dashboard has the real charges.
 

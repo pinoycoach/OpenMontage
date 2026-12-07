@@ -51,3 +51,62 @@ def test_user_sign_in_is_used_when_all_three_values_are_set(monkeypatch):
     monkeypatch.setenv("GDRIVE_REFRESH_TOKEN", "1//refresh")
     s, who = du._session()
     assert who == "Nap's Google account" and s.credentials.refresh_token == "1//refresh"
+
+
+class FakeDrive:
+    """Drive's files API in memory: folders and files by (name, parent)."""
+
+    def __init__(self, existing=()):
+        self.items = list(existing)  # (name, parent, size, is_folder)
+        self.uploaded, self.queries = [], []
+
+    def get(self, url, params):
+        self.queries.append(params["q"])
+        import re
+        name = re.search(r"name = '((?:[^'\\]|\\.)*)'", params["q"]).group(1).replace("\\'", "'").replace("\\\\", "\\")
+        parent = re.search(r"'([^']*)' in parents", params["q"]).group(1)
+        folders = "folder" in params["q"]
+        hits = [{"id": f"{n}-id", "size": str(sz)} for n, par, sz, f in self.items
+                if n == name and par == parent and f == folders]
+        return _Resp({"files": hits})
+
+    def post(self, url, params=None, json=None, headers=None):
+        if "upload" in url:
+            self.uploaded.append(json["name"])
+            return _Resp({}, {"Location": "https://upload/session"})
+        self.items.append((json["name"], json["parents"][0], 0, True))
+        return _Resp({"id": f"{json['name']}-id"})
+
+    def put(self, url, data=None, headers=None):
+        return _Resp({"id": "new-file"})
+
+
+class _Resp:
+    def __init__(self, body, headers=None):
+        self.body, self.headers = body, headers or {}
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self.body
+
+
+def test_a_rerun_skips_files_already_uploaded(tmp_path, monkeypatch):
+    batch = _batch(tmp_path)
+    # A first run stopped after the MP4: its folder and that file are already in Drive.
+    drive = FakeDrive([("batch9_feelers", "PARENT", 0, True), ("arnis_feeler_v1.mp4", "batch9_feelers-id", 10, False)])
+    monkeypatch.setattr(du, "_session", lambda: (drive, "test"))
+    lines = du.upload_batch(batch, "PARENT")
+    assert drive.uploaded == ["REPORT.md", "01.jpg"]
+    assert lines[-1] == "uploaded 2 files as test, skipped 1 already in Drive"
+
+
+def test_a_name_with_an_apostrophe_is_quoted(tmp_path, monkeypatch):
+    b = tmp_path / "Nap's batch"
+    b.mkdir()
+    (b / "a.mp4").write_bytes(b"x")
+    drive = FakeDrive()
+    monkeypatch.setattr(du, "_session", lambda: (drive, "test"))
+    du.upload_batch(b, "PARENT")
+    assert "name = 'Nap\\'s batch'" in drive.queries[0] and drive.uploaded == ["a.mp4"]
