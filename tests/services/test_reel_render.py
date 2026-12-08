@@ -124,7 +124,7 @@ class TestEndpoint:
     def client(self, monkeypatch):
         monkeypatch.setattr(rr, "RENDER_TOKEN", "secret")
 
-        def fake_render(props, job_dir, aspect):
+        def fake_render(props, job_dir, aspect, timeout=None):
             out = job_dir / "reel.mp4"
             out.write_bytes(b"fake-mp4")
             return out
@@ -243,7 +243,7 @@ class TestMusic:
         monkeypatch.setattr(rr, "RENDER_TOKEN", "secret")
         seen = {}
 
-        def fake_render(props, job_dir, aspect):
+        def fake_render(props, job_dir, aspect, timeout=None):
             seen["audio"] = props["audio"]
             out = job_dir / "reel.mp4"
             out.write_bytes(b"mp4")
@@ -328,9 +328,9 @@ class TestTalkingScenes:
     def test_endpoint_reports_talking_header(self, monkeypatch, tmp_path: Path):
         monkeypatch.setattr(rr, "RENDER_TOKEN", "secret")
         monkeypatch.setattr(rr, "transcribe", lambda p: None)
-        monkeypatch.setattr(rr, "add_talking_scenes", lambda props, req, job_dir, voice, failures=None: 1)
+        monkeypatch.setattr(rr, "add_talking_scenes", lambda props, req, job_dir, voice, failures=None, latest=None: 1)
 
-        def fake_render(props, job_dir, aspect):
+        def fake_render(props, job_dir, aspect, timeout=None):
             out = job_dir / "reel.mp4"
             out.write_bytes(b"mp4")
             return out
@@ -542,9 +542,9 @@ class TestCardsAndMotion:
 
     def test_endpoint_reports_motion_header(self, monkeypatch):
         monkeypatch.setattr(rr, "RENDER_TOKEN", "secret")
-        monkeypatch.setattr(rr, "add_motion_scenes", lambda props, req, job_dir, paths, failures=None: 1)
+        monkeypatch.setattr(rr, "add_motion_scenes", lambda props, req, job_dir, paths, failures=None, latest=None: 1)
 
-        def fake_render(props, job_dir, aspect):
+        def fake_render(props, job_dir, aspect, timeout=None):
             out = job_dir / "reel.mp4"
             out.write_bytes(b"mp4")
             return out
@@ -666,7 +666,13 @@ class TestDub:
         # 3 s line squeezed by at most 1.35x into 2 s of room: it still reaches past 4 s * (no further than the buffer)
         assert np.abs(pcm[int(2.2 * rate): int(3.8 * rate)]).max() > 1000
 
-    def test_subtitle_file(self, tmp_path: Path):
+    def test_voice_track_skips_a_line_after_the_videos_end(self, tmp_path: Path):
+        a = self._tone(tmp_path / "a.mp3", 1.0)
+        lines = [self._line(0.5, 1.5), self._line(9.0, 10.0)]  # the video is only 4 s long
+        out = rr.voice_track(lines, [a, a], 4.0, tmp_path / "voices.wav")
+        assert out.exists()
+
+
         out = rr.subtitle_file([self._line(1.0, 2.5, "Ano {ito}?"), self._line(0.0, 0.8, "")], 720, 1280, 120,
                                tmp_path / "s.ass")
         text = out.read_text()
@@ -723,7 +729,7 @@ class TestDub:
         out = rr.prepend_intro(intro, main, 360, 640, tmp_path / "out.mp4")
         assert abs(rr.probe_duration(out) - 5.0) < 0.3
         assert rr.probe_size(out) == (360, 640)
-        assert rr._has_audio(out)
+        assert rr.finishing.has_audio(out)
 
     def test_render_rejects_long_intro(self, monkeypatch, tmp_path: Path):
         monkeypatch.setattr(rr, "RENDER_TOKEN", "secret")
@@ -813,7 +819,7 @@ class TestSafety:
     """Token on every route, lock before fal, fal spend log and cap, the source cache, stream size."""
 
     def _render_stub(self, monkeypatch):
-        def fake_render(props, job_dir, aspect):
+        def fake_render(props, job_dir, aspect, timeout=None):
             out = job_dir / "reel.mp4"
             out.write_bytes(b"fake-mp4")
             return out
@@ -856,7 +862,7 @@ class TestSafety:
         monkeypatch.setattr(rr, "RENDER_TOKEN", "secret")
         self._render_stub(monkeypatch)
 
-        def failing_talk(props, req, job_dir, voice, failures=None):
+        def failing_talk(props, req, job_dir, voice, failures=None, latest=None):
             failures.append("talking scene 1")
             return 0
 
@@ -899,6 +905,7 @@ class TestSafety:
 
     def test_daily_cap_refuses_past_the_cap(self, monkeypatch, capsys):
         monkeypatch.setattr(rr, "FAL_DAILY_CAP_USD", 0.10)
+        monkeypatch.setattr(rr, "FAL_MAX_INSTANCES", 1)
         monkeypatch.setattr(rr, "_fal_spend", {"day": "", "usd": 0.0})
         sent = []
         monkeypatch.setattr(rr, "_fal_run", lambda model, body, deadline, tag: sent.append(model) or {"ok": 1})
@@ -914,7 +921,99 @@ class TestSafety:
         rr._fal_paid("talking", "fal-ai/flashtalk", {}, time.monotonic() + 60, 2.0)
         assert len(sent) == 3
 
-    def test_estimates_follow_the_model(self):
+    def test_without_a_bucket_each_instance_gets_its_share_of_the_cap(self, monkeypatch):
+        monkeypatch.setattr(rr, "FAL_DAILY_CAP_USD", 0.12)
+        monkeypatch.setattr(rr, "FAL_MAX_INSTANCES", 3)  # $0.04 each, so 3 instances can't pass $0.12
+        monkeypatch.setattr(rr, "_fal_spend", {"day": "", "usd": 0.0})
+        monkeypatch.setattr(rr, "_fal_run", lambda model, body, deadline, tag: {"ok": 1})
+        rr._fal_paid("talking", "fal-ai/flashtalk", {}, time.monotonic() + 60, 2.0)  # $0.04
+        with pytest.raises(RuntimeError, match="cap"):
+            rr._fal_paid("talking", "fal-ai/flashtalk", {}, time.monotonic() + 60, 2.0)
+
+    def test_shared_cap_counts_every_instance_and_survives_a_race(self, monkeypatch, capsys):
+        """The day's total lives in one Cloud Storage file; a write that lost a race (412) reads again."""
+        import urllib.error
+        store = {"usd": 0.07, "gen": 5}  # $0.07 already spent today by other instances
+        raced = []
+
+        class Resp(io.BytesIO):
+            headers: dict = {}
+
+        def fake_gcs(method, url, data=None, content_type=None):
+            if method == "GET":
+                r = Resp(json.dumps({"usd": store["usd"]}).encode())
+                r.headers = {"x-goog-generation": str(store["gen"])}
+                return r
+            if not raced:  # another instance writes first, once
+                raced.append(1)
+                store.update(usd=store["usd"] + 0.01, gen=store["gen"] + 1)
+            if f"ifGenerationMatch={store['gen']}" not in url:
+                raise urllib.error.HTTPError(url, 412, "precondition", {}, None)
+            store.update(usd=json.loads(data)["usd"], gen=store["gen"] + 1)
+            return Resp(b"{}")
+
+        monkeypatch.setattr(rr, "FAL_DAILY_CAP_USD", 0.10)
+        monkeypatch.setattr(rr, "FAL_SPEND_BUCKET", "spend-bucket")
+        monkeypatch.setattr(rr, "_gcs", fake_gcs)
+        sent = []
+        monkeypatch.setattr(rr, "_fal_run", lambda model, body, deadline, tag: sent.append(1) or {"ok": 1})
+        rr._fal_paid("talking", "fal-ai/flashtalk", {}, time.monotonic() + 60, 0.5)  # $0.01: 0.08 -> 0.09
+        assert store["usd"] == pytest.approx(0.09) and len(sent) == 1
+        with pytest.raises(RuntimeError, match="cap"):  # $0.04 more would pass $0.10
+            rr._fal_paid("talking", "fal-ai/flashtalk", {}, time.monotonic() + 60, 2.0)
+        assert len(sent) == 1 and store["usd"] == pytest.approx(0.09)
+
+    def test_shared_cap_refuses_when_the_total_cant_be_read(self, monkeypatch, capsys):
+        monkeypatch.setattr(rr, "FAL_DAILY_CAP_USD", 5.0)
+        monkeypatch.setattr(rr, "FAL_SPEND_BUCKET", "spend-bucket")
+
+        def down(*a, **k):
+            raise OSError("metadata server unreachable")
+        monkeypatch.setattr(rr, "_gcs", down)
+        sent = []
+        monkeypatch.setattr(rr, "_fal_run", lambda model, body, deadline, tag: sent.append(1) or {"ok": 1})
+        with pytest.raises(RuntimeError, match="spend total"):
+            rr._fal_paid("talking", "fal-ai/flashtalk", {}, time.monotonic() + 60, 2.0)
+        assert sent == []  # fail closed: no paid job without a readable total
+        logs = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+        assert logs[-1]["status"] == "spend-check-failed"
+
+    def test_a_failed_fal_check_doesnt_throw_away_the_clip(self, monkeypatch):
+        monkeypatch.setattr(rr.time, "sleep", lambda s: None)
+        replies = iter([RuntimeError("fal HTTP 502"), {"status": "COMPLETED"}, OSError("connection reset"),
+                        {"status": "COMPLETED"}, {"video": {"url": "https://cdn/clip.mp4"}}])
+
+        def fake_json(url, body=None, timeout=60, method=None):
+            if body is not None:
+                return {"status_url": "https://q/status", "response_url": "https://q/result"}
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+        monkeypatch.setattr(rr, "_fal_json", fake_json)
+        assert rr._fal_run("m", {"x": 1}, time.monotonic() + 60, "motion") == {"video": {"url": "https://cdn/clip.mp4"}}
+
+    def test_render_gets_only_the_time_cloud_run_leaves(self, monkeypatch):
+        monkeypatch.setattr(rr, "RENDER_TOKEN", "secret")
+        monkeypatch.setattr(rr, "finish_reel", _no_finish)
+        given = []
+
+        def fake_render(props, job_dir, aspect, timeout=None):
+            given.append(timeout)
+            out = job_dir / "reel.mp4"
+            out.write_bytes(b"fake-mp4")
+            return out
+        monkeypatch.setattr(rr, "render", fake_render)
+        client = TestClient(rr.app)
+        body = {"scenes": [{"image": PNG_URL, "durationSeconds": 2}]}
+        monkeypatch.setattr(rr, "REQUEST_TIMEOUT_SECONDS", 400)
+        assert client.post("/render", json=body, headers={"Authorization": "Bearer secret"}).status_code == 200
+        assert 250 < given[0] <= 400 - rr.FINISH_RESERVE_SECONDS  # not the full 840 s
+        monkeypatch.setattr(rr, "REQUEST_TIMEOUT_SECONDS", rr.FINISH_RESERVE_SECONDS + 10)
+        r = client.post("/render", json=body, headers={"Authorization": "Bearer secret"})
+        assert r.status_code == 504 and len(given) == 1  # a clear error instead of a cut-off request
+
+
         assert rr.fal_estimate("motion", "fal-ai/kling-video/v2.5-turbo/standard/image-to-video", 5) == 0.21
         assert rr.fal_estimate("motion", "some/new-model", 5) == 0.7  # unknown: the kind's fallback rate
         assert rr.fal_estimate("stems", rr.FAL_STEMS_MODEL, 900) == rr.FAL_STEMS_USD
@@ -996,7 +1095,7 @@ class TestFinishing:
     def _client(self, monkeypatch, calls: list):
         monkeypatch.setattr(rr, "RENDER_TOKEN", "secret")
 
-        def fake_render(props, job_dir, aspect):
+        def fake_render(props, job_dir, aspect, timeout=None):
             out = job_dir / "reel.mp4"
             out.write_bytes(b"raw-render")
             return out

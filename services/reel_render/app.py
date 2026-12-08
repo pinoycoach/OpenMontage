@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -50,6 +51,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPOSER_DIR = REPO_ROOT / "remotion-composer"
 RENDER_TOKEN = os.environ.get("RENDER_TOKEN", "")
 RENDER_TIMEOUT_SECONDS = int(os.environ.get("RENDER_TIMEOUT_SECONDS", "840"))
+# Cloud Run ends every request at this many seconds (the service's --timeout). A reel plans its fal waits,
+# render and finishing inside it, so paid clips are never thrown away by a request that is cut off.
+REQUEST_TIMEOUT_SECONDS = int(os.environ.get("REQUEST_TIMEOUT_SECONDS", "900"))
+# Kept free for the render after fal, and for the finishing pass after the render.
+RENDER_RESERVE_SECONDS = 360
+FINISH_RESERVE_SECONDS = 90
 # "whisper" times captions to the real speech; anything else spreads words evenly per scene.
 CAPTION_SYNC = os.environ.get("CAPTION_SYNC", "whisper")
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base")
@@ -84,6 +91,12 @@ FAL_STEMS_USD = 0.65
 # Optional spend brake: past this many estimated USD per day (Manila time) fal is not called and
 # the scene or background falls back as if fal had failed. Unset means no cap.
 FAL_DAILY_CAP_USD = float(os.environ["FAL_DAILY_CAP_USD"]) if os.environ.get("FAL_DAILY_CAP_USD") else None
+# The cap counts every instance's spend only when they share one total: a JSON file per day in this Cloud
+# Storage bucket (the service account needs object read and write on it). Without a bucket each instance
+# keeps its own total, so each gets an equal share of the cap (the service's --max-instances).
+FAL_SPEND_BUCKET = os.environ.get("FAL_SPEND_BUCKET", "")
+FAL_MAX_INSTANCES = max(1, int(os.environ.get("FAL_MAX_INSTANCES", "3")))
+METADATA_TOKEN_URL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
 MANILA = timezone(timedelta(hours=8))  # Asia/Manila is UTC+8 all year (no daylight saving)
 MAX_FAL_RESULT_BYTES = 500 * 1024 * 1024
 MAX_SCENES = 30
@@ -699,10 +712,14 @@ def _fal_run(model: str, body: dict, deadline: float, tag: str) -> dict:
     job = _fal_json(f"https://queue.fal.run/{model}", body)
     status_url, response_url = job["status_url"], job["response_url"]
     while True:
-        status = _fal_json(status_url).get("status")
-        if status == "COMPLETED":
-            return _fal_json(response_url)
-        if status not in ("IN_QUEUE", "IN_PROGRESS"):
+        try:
+            status = _fal_json(status_url).get("status")
+            if status == "COMPLETED":
+                return _fal_json(response_url)
+        except Exception as exc:  # a blip: the job is still running (and billed) at fal, so keep asking
+            print(f"[{tag}] fal check failed, trying again: {exc}", flush=True)
+            status = None
+        if status not in (None, "IN_QUEUE", "IN_PROGRESS", "COMPLETED"):
             raise RuntimeError(f"fal job ended as {status}")
         if time.monotonic() > deadline:
             try:
@@ -729,22 +746,73 @@ def _fal_log(severity: str, **fields) -> None:
     print(json.dumps({"severity": severity, "event": "fal_job", **fields}), flush=True)
 
 
+class SpendCapReached(Exception):
+    def __init__(self, day_total: float, cap: float):
+        super().__init__(f"daily fal cap of ${cap:g} reached")
+        self.day_total, self.cap = day_total, cap
+
+
+def _gcs(method: str, url: str, data: Optional[bytes] = None, content_type: Optional[str] = None):
+    """A Cloud Storage JSON API call as the service's own account (token from the metadata server)."""
+    meta = urllib.request.Request(METADATA_TOKEN_URL, headers={"Metadata-Flavor": "Google"})
+    with urllib.request.urlopen(meta, timeout=10) as resp:
+        token = json.loads(resp.read().decode())["access_token"]
+    headers = {"Authorization": f"Bearer {token}", **({"Content-Type": content_type} if content_type else {})}
+    return urllib.request.urlopen(urllib.request.Request(url, data=data, method=method, headers=headers), timeout=15)
+
+
+def _shared_spend_add(day: str, estimate: float, cap: float) -> float:
+    """Add `estimate` to the day's total that every instance shares (fal-spend/<day>.json in FAL_SPEND_BUCKET),
+    unless it would pass `cap`; returns the new total. A write only lands if no other instance changed the
+    file since it was read (ifGenerationMatch), so two instances can't both spend the last dollar."""
+    name = urllib.parse.quote(f"fal-spend/{day}.json", safe="")
+    bucket = urllib.parse.quote(FAL_SPEND_BUCKET, safe="")
+    for _ in range(5):
+        try:
+            with _gcs("GET", f"https://storage.googleapis.com/storage/v1/b/{bucket}/o/{name}?alt=media") as resp:
+                usd, generation = float(json.loads(resp.read().decode())["usd"]), resp.headers["x-goog-generation"]
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            usd, generation = 0.0, "0"  # the day's first job: the file must not exist yet
+        if usd + estimate > cap:
+            raise SpendCapReached(usd, cap)
+        try:
+            _gcs("POST", f"https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o?uploadType=media"
+                         f"&name={name}&ifGenerationMatch={generation}",
+                 json.dumps({"usd": round(usd + estimate, 4)}).encode(), "application/json").close()
+            return usd + estimate
+        except urllib.error.HTTPError as exc:
+            if exc.code != 412:  # 412: another instance wrote first; read again
+                raise
+    raise RuntimeError("the shared fal spend total kept changing")
+
+
 def _fal_paid(tag: str, model: str, body: dict, deadline: float, seconds: float) -> dict:
     """_fal_run with the daily cap and a log line. A refused job raises like a failed one, so the
-    caller falls back the same way."""
+    caller falls back the same way. When the spend total can't be read, the job is refused too."""
     estimate = fal_estimate(tag, model, seconds)
     line = {"tag": tag, "model": model, "seconds": round(seconds, 2), "estimateUsd": estimate}
     with _fal_spend_lock:
         today = datetime.now(MANILA).date().isoformat()
         if _fal_spend["day"] != today:
             _fal_spend.update(day=today, usd=0.0)
-        if FAL_DAILY_CAP_USD is not None and _fal_spend["usd"] + estimate > FAL_DAILY_CAP_USD:
-            _fal_log("WARNING", **line, status="cap", dayTotalUsd=round(_fal_spend["usd"], 4),
-                     capUsd=FAL_DAILY_CAP_USD)
-            raise RuntimeError(f"daily fal cap of ${FAL_DAILY_CAP_USD:g} reached")
         # Counted when sent: a job that fails or is cancelled may still be billed.
-        _fal_spend["usd"] += estimate
-        day_total = round(_fal_spend["usd"], 4)
+        try:
+            if FAL_DAILY_CAP_USD is not None and FAL_SPEND_BUCKET:
+                day_total = round(_shared_spend_add(today, estimate, FAL_DAILY_CAP_USD), 4)
+            else:
+                cap = FAL_DAILY_CAP_USD / FAL_MAX_INSTANCES if FAL_DAILY_CAP_USD is not None else None
+                if cap is not None and _fal_spend["usd"] + estimate > cap:
+                    raise SpendCapReached(_fal_spend["usd"], cap)
+                _fal_spend["usd"] += estimate
+                day_total = round(_fal_spend["usd"], 4)
+        except SpendCapReached as hit:
+            _fal_log("WARNING", **line, status="cap", dayTotalUsd=round(hit.day_total, 4), capUsd=round(hit.cap, 4))
+            raise RuntimeError(str(hit)) from hit
+        except Exception as exc:
+            _fal_log("WARNING", **line, status="spend-check-failed", error=str(exc)[:300])
+            raise RuntimeError(f"couldn't check the fal spend total: {exc}") from exc
     try:
         result = _fal_run(model, body, deadline, tag)
     except Exception as exc:
@@ -784,12 +852,27 @@ MOTION_DEFAULT_PROMPT = ("Subtle, natural motion in the scene; gentle slow camer
                          "Keep the people, objects and composition the same.")
 
 
-def motion_clip(image: Path, prompt: Optional[str], seconds: float, out: Path, deadline: float) -> Path:
-    """Animate a scene image with fal (Kling) and retime the clip to exactly `seconds`."""
-    still = out.with_name(out.stem + "-still.jpg")
+def _motion_still(image: Path, still: Path) -> Path:
+    """The scene image as a JPEG at most 1080 wide, to send to fal."""
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(image),
                     "-vf", "scale='min(1080,iw)':-2", "-q:v", "3", str(still)],
                    check=True, capture_output=True, timeout=60)
+    return still
+
+
+def _retime(raw: Path, seconds: float, duration: float, out: Path) -> Path:
+    """Stretch or squeeze a fal clip to the scene's length so it neither freezes nor gets cut short."""
+    factor = seconds / (probe_duration(raw) or duration)
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(raw), "-an",
+                    "-vf", f"setpts={factor:.4f}*PTS", "-t", f"{seconds:.3f}",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", str(out)],
+                   check=True, capture_output=True, timeout=180)
+    return out
+
+
+def motion_clip(image: Path, prompt: Optional[str], seconds: float, out: Path, deadline: float) -> Path:
+    """Animate a scene image with fal (Kling) and retime the clip to exactly `seconds`."""
+    still = _motion_still(image, out.with_name(out.stem + "-still.jpg"))
     duration = min(10, max(3, math.ceil(seconds)))
     result = _fal_paid("motion", FAL_MOTION_MODEL, {
         "start_image_url": _fal_file_url(still, "image/jpeg"),
@@ -799,13 +882,7 @@ def motion_clip(image: Path, prompt: Optional[str], seconds: float, out: Path, d
         "negative_prompt": "blur, distort, low quality, text, captions, watermark, morphing faces",
     }, deadline, duration)
     raw = _download(result["video"]["url"], out.with_name(out.stem + "-raw.mp4"))
-    # Stretch or squeeze to the scene's length so the clip neither freezes nor gets cut short.
-    factor = seconds / (probe_duration(raw) or duration)
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(raw), "-an",
-                    "-vf", f"setpts={factor:.4f}*PTS", "-t", f"{seconds:.3f}",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", str(out)],
-                   check=True, capture_output=True, timeout=180)
-    return out
+    return _retime(raw, seconds, duration, out)
 
 
 H3_DEFAULT_PROMPT = ("One continuous cinematic shot with a slow, smooth camera move. Keep the place, objects, "
@@ -818,10 +895,7 @@ def h3_motion_clip(image: Path, prompt: Optional[str], seconds: float, out: Path
     exactly `seconds`. No end keyframe: given one, H3 doesn't move into it, it hard-cuts to it partway
     through (1.1-2.3 s into a 2-3 s clip, measured 23 Oct 2026), which put the next scene's picture
     under the current caption. The next scene's own clip opens on that picture anyway."""
-    still = out.with_name(f"{out.stem}-start.jpg")
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(image),
-                    "-vf", "scale='min(1080,iw)':-2", "-q:v", "3", str(still)],
-                   check=True, capture_output=True, timeout=60)
+    still = _motion_still(image, out.with_name(f"{out.stem}-start.jpg"))
     start_url = _fal_file_url(still, "image/jpeg")
     duration = min(15, max(2, math.ceil(seconds)))
     body = {
@@ -835,16 +909,11 @@ def h3_motion_clip(image: Path, prompt: Optional[str], seconds: float, out: Path
     }
     result = _fal_paid("motion", FAL_H3_MOTION_MODEL, body, deadline, duration)
     raw = _download(result["video"]["url"], out.with_name(out.stem + "-raw.mp4"))
-    factor = seconds / (probe_duration(raw) or duration)
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(raw), "-an",
-                    "-vf", f"setpts={factor:.4f}*PTS", "-t", f"{seconds:.3f}",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", str(out)],
-                   check=True, capture_output=True, timeout=180)
-    return out
+    return _retime(raw, seconds, duration, out)
 
 
 def add_motion_scenes(props: dict, req: RenderRequest, job_dir: Path, image_paths: list[Path],
-                      failures: Optional[list] = None) -> int:
+                      failures: Optional[list] = None, latest: float = math.inf) -> int:
     """Swap the requested scenes for animated clips; a scene whose clip fails keeps its image (and is
     added to `failures`). Card scenes and talking scenes are skipped. Returns how many scenes now move."""
     cuts = props["cuts"]
@@ -855,7 +924,7 @@ def add_motion_scenes(props: dict, req: RenderRequest, job_dir: Path, image_path
     wanted = wanted[:MAX_H3_MOTION_SCENES if h3 else MAX_MOTION_SCENES]
     if not (wanted and FAL_KEY):
         return 0
-    deadline = time.monotonic() + MOTION_TIMEOUT_SECONDS
+    deadline = min(time.monotonic() + MOTION_TIMEOUT_SECONDS, latest)
     moved = 0
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(wanted), MOTION_WORKERS)) as pool:
@@ -884,7 +953,7 @@ def add_motion_scenes(props: dict, req: RenderRequest, job_dir: Path, image_path
 
 
 def add_talking_scenes(props: dict, req: RenderRequest, job_dir: Path, voice_path: Optional[Path],
-                       failures: Optional[list] = None) -> int:
+                       failures: Optional[list] = None, latest: float = math.inf) -> int:
     """Swap the requested scenes for talking clips; a scene whose clip fails keeps its image (and is
     added to `failures`). Returns how many scenes now talk."""
     cuts = props["cuts"]
@@ -898,7 +967,7 @@ def add_talking_scenes(props: dict, req: RenderRequest, job_dir: Path, voice_pat
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(original),
                     "-vf", "scale='min(768,iw)':-2", "-q:v", "3", str(face)],
                    check=True, capture_output=True, timeout=60)
-    deadline = time.monotonic() + TALKING_TIMEOUT_SECONDS
+    deadline = min(time.monotonic() + TALKING_TIMEOUT_SECONDS, latest)
     talked = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(wanted)) as pool:
         futures = {
@@ -1009,7 +1078,7 @@ def fit_clip(raw: bytes, ext: str, seconds: float, stem: Path) -> Path:
     return out
 
 
-def render(props: dict, job_dir: Path, aspect: str) -> Path:
+def render(props: dict, job_dir: Path, aspect: str, timeout: float = RENDER_TIMEOUT_SECONDS) -> Path:
     width, height = (1080, 1920) if aspect == "9:16" else (1920, 1080)
     props_path = job_dir / "props.json"
     props_path.write_text(json.dumps(props), encoding="utf-8")
@@ -1021,7 +1090,7 @@ def render(props: dict, job_dir: Path, aspect: str) -> Path:
     ]
     try:
         proc = subprocess.run(cmd, cwd=COMPOSER_DIR, capture_output=True, text=True,
-                              timeout=RENDER_TIMEOUT_SECONDS)
+                              timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise HTTPException(504, "Render took too long.") from exc
     if proc.returncode != 0 or not out.exists():
@@ -1036,7 +1105,9 @@ def finish_reel(raw: Path, req: RenderRequest, job_dir: Path) -> tuple[Path, dic
     if not (req.aiLabel or req.normalizeAudio):
         return raw, {}
     out = job_dir / "final.mp4"
-    return out, finishing.finish(raw, out, ai_label=req.aiLabel, normalize=req.normalizeAudio, trim_lead=req.loop)
+    # "medium", not the batch script's "slow": several times faster at the same CRF, so it fits Cloud Run's time limit.
+    return out, finishing.finish(raw, out, ai_label=req.aiLabel, normalize=req.normalizeAudio, trim_lead=req.loop,
+                                 preset="medium")
 
 
 def finish_headers(info: dict) -> dict:
@@ -1060,6 +1131,7 @@ def healthz() -> dict:
 
 @app.post("/render")
 def render_reel(req: RenderRequest, background: BackgroundTasks) -> StreamingResponse:
+    cutoff = time.monotonic() + REQUEST_TIMEOUT_SECONDS  # when Cloud Run will end this request
     job_dir = Path(tempfile.mkdtemp(prefix=f"reel-{uuid.uuid4().hex[:8]}-"))
     background.add_task(shutil.rmtree, job_dir, ignore_errors=True)
     try:
@@ -1111,8 +1183,11 @@ def render_reel(req: RenderRequest, background: BackgroundTasks) -> StreamingRes
             # Talking and motion clips come from fal at the same time.
             fal_failures: list[str] = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                talking_job = pool.submit(add_talking_scenes, props, req, job_dir, voice_path, failures=fal_failures)
-                motion_job = pool.submit(add_motion_scenes, props, req, job_dir, image_paths, failures=fal_failures)
+                fal_latest = cutoff - RENDER_RESERVE_SECONDS - FINISH_RESERVE_SECONDS
+                talking_job = pool.submit(add_talking_scenes, props, req, job_dir, voice_path, failures=fal_failures,
+                                          latest=fal_latest)
+                motion_job = pool.submit(add_motion_scenes, props, req, job_dir, image_paths, failures=fal_failures,
+                                         latest=fal_latest)
                 talked, moved = talking_job.result(), motion_job.result()
             if music_path:
                 total = max(c["out_seconds"] for c in props["cuts"]) + TAIL_SECONDS
@@ -1127,7 +1202,10 @@ def render_reel(req: RenderRequest, background: BackgroundTasks) -> StreamingRes
                     props["audio"]["narration"] = {"src": mixed.name, "volume": 1}
                 except Exception as exc:  # effects are a nice-to-have; render without them
                     print(f"[sfx] skipped: {exc}", flush=True)
-            out = render(props, job_dir, req.aspectRatio)
+            left = cutoff - time.monotonic() - FINISH_RESERVE_SECONDS
+            if left < 30:
+                raise HTTPException(504, "No time left to render this reel. Try fewer motion or talking scenes.")
+            out = render(props, job_dir, req.aspectRatio, timeout=min(RENDER_TIMEOUT_SECONDS, left))
             # The tag and the loudness pass, inside the lock: it re-encodes the video on the same CPUs.
             out, finished = finish_reel(out, req, job_dir)
         finally:
@@ -1455,18 +1533,12 @@ class DubRenderRequest(BaseModel):
 MAX_INTRO_SECONDS = 15
 
 
-def _has_audio(path: Path) -> bool:
-    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
-                          "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=30).stdout
-    return bool(out.strip())
-
-
 def prepend_intro(intro: Path, main: Path, width: int, height: int, out: Path) -> Path:
     """The intro clip, fitted to the episode's frame (letterboxed if its shape differs), then the episode."""
     duration = probe_duration(intro)
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(intro), "-i", str(main)]
     intro_audio = "[0:a]"
-    if not _has_audio(intro):
+    if not finishing.has_audio(intro):
         cmd += ["-f", "lavfi", "-t", f"{duration:.3f}", "-i", f"anullsrc=r={VOICE_RATE}:cl=stereo"]
         intro_audio = "[2:a]"
     norm_a = f"aresample={VOICE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo"
@@ -1690,6 +1762,9 @@ def voice_track(lines: list[DubLine], paths: list[Path], total: float, out: Path
         tempo = min(MAX_SPEEDUP, length / room) if length > room else 1.0
         pcm = _decode_line(paths[i], tempo)
         at = int(line.start * VOICE_RATE)
+        if at >= len(buffer):  # starts after the video ends (bad timings): nothing to hear it over
+            print(f"[dub] line {i + 1} starts at {line.start:.2f} s, after the video's end; skipped", flush=True)
+            continue
         end = min(at + len(pcm), len(buffer))
         buffer[at:end] += pcm[: end - at]
     peak = float(np.max(np.abs(buffer))) or 1.0

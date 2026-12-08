@@ -59,9 +59,14 @@ def _session():
     return AuthorizedSession(creds), info.get("client_email", "?")
 
 
+def _quoted(text: str) -> str:
+    """A name inside a Drive search's single quotes ("Nap's batch" would end the string early)."""
+    return text.replace("\\", "\\\\").replace("'", "\\'")
+
+
 def _folder(s, name: str, parent: str) -> str:
     """Find or create a sub-folder by name (so re-runs don't make duplicates)."""
-    q = (f"name = '{name}' and '{parent}' in parents and mimeType = 'application/vnd.google-apps.folder' "
+    q = (f"name = '{_quoted(name)}' and '{parent}' in parents and mimeType = 'application/vnd.google-apps.folder' "
          "and trashed = false")
     r = s.get(f"{API}/drive/v3/files", params={"q": q, "fields": "files(id)", "supportsAllDrives": "true",
                                                "includeItemsFromAllDrives": "true"})
@@ -73,6 +78,15 @@ def _folder(s, name: str, parent: str) -> str:
                json={"name": name, "parents": [parent], "mimeType": "application/vnd.google-apps.folder"})
     r.raise_for_status()
     return r.json()["id"]
+
+
+def _already_there(s, path: Path, parent: str) -> bool:
+    """A file of the same name and size is already in the folder (a re-run after a stopped upload)."""
+    q = f"name = '{_quoted(path.name)}' and '{parent}' in parents and trashed = false"
+    r = s.get(f"{API}/drive/v3/files", params={"q": q, "fields": "files(size)", "supportsAllDrives": "true",
+                                               "includeItemsFromAllDrives": "true"})
+    r.raise_for_status()
+    return any(int(f.get("size", -1)) == path.stat().st_size for f in r.json().get("files", []))
 
 
 def _upload(s, path: Path, parent: str) -> str:
@@ -94,13 +108,19 @@ def upload_batch(folder: Path, parent: str, dry_run: bool = False) -> list[str]:
         return lines
     s, who = _session()
     ids = {Path("."): _folder(s, folder.name, parent)}
+    skipped = 0
     for p in files:
         rel = p.relative_to(folder).parent
         for part in [Path(*rel.parts[:i + 1]) for i in range(len(rel.parts))]:
             if part not in ids:
                 ids[part] = _folder(s, part.name, ids[part.parent if part.parent != Path("") else Path(".")])
-        _upload(s, p, ids[rel if rel != Path("") else Path(".")])
-    return lines + [f"uploaded {len(files)} files as {who}"]
+        target = ids[rel if rel != Path("") else Path(".")]
+        if _already_there(s, p, target):
+            skipped += 1
+            continue
+        _upload(s, p, target)
+    note = f", skipped {skipped} already in Drive" if skipped else ""
+    return lines + [f"uploaded {len(files) - skipped} files as {who}{note}"]
 
 
 def main(argv: list[str] | None = None) -> int:
