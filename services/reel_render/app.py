@@ -1016,11 +1016,14 @@ def card_clip_video(card_image: Path, clip: CardClip, stem: Path) -> Path:
     graph = (f"[1:v]fps=30,crop={clip.sw:.2f}:{clip.sh:.2f}:{clip.sx:.2f}:{clip.sy:.2f},scale={clip.w}:{clip.h},"
              "setsar=1,format=yuva420p[c];"
              f"[2:v]scale={clip.w}:{clip.h},format=gray[m];"
-             "[c][m]alphamerge[cm];"
+             "[c][m]alphamerge=shortest=1[cm];"
              "[0:v]scale=1080:1920,setsar=1,format=yuv420p[bg];"
              f"[bg][cm]overlay={clip.x}:{clip.y}:shortest=1:format=auto,format=yuv420p[v]")
     proc = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-loop", "1", "-framerate", "30", "-i", str(card_image),
-                           "-i", str(src), "-i", str(mask), "-filter_complex", graph, "-map", "[v]", "-an",
+                           # The mask loops at the clip's rate (alphamerge ends with the clip): with a one-frame
+                           # mask, the clip stood still under Debian bookworm's ffmpeg 5.1 (the image's), not 6.x.
+                           "-i", str(src), "-loop", "1", "-framerate", "30", "-i", str(mask),
+                           "-filter_complex", graph, "-map", "[v]", "-an",
                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", str(out)],
                           capture_output=True, text=True, timeout=300)
     if proc.returncode != 0 or not out.exists():
