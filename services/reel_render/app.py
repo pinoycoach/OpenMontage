@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import binascii
 import concurrent.futures
+import hashlib
 import hmac
 import json
 import math
@@ -1233,11 +1234,12 @@ def render_reel(req: RenderRequest, background: BackgroundTasks) -> StreamingRes
 CLIP_CACHE = Path(os.environ.get("CLIP_CACHE", "/tmp/clip-sources"))
 CLIP_CACHE_MAX_BYTES = int(os.environ.get("CLIP_CACHE_MAX_MB", "2500")) * 1024 * 1024
 MAX_SOURCE_BYTES = int(os.environ.get("MAX_SOURCE_MB", "1500")) * 1024 * 1024
-MAX_SOURCE_MINUTES = float(os.environ.get("MAX_SOURCE_MINUTES", "90"))
+MAX_SOURCE_MINUTES = float(os.environ.get("MAX_SOURCE_MINUTES", "240"))
 DRIVE_DOWNLOAD_DEADLINE_S = float(os.environ.get("DRIVE_DOWNLOAD_DEADLINE_S", "600"))
 # A source handed out this recently may still be read by its request (Cloud Run ends requests at 900 s).
 SOURCE_IN_USE_SECONDS = 900
 MAX_CLIP_SECONDS = 90
+SHOT_CUT_SCORE = 0.3  # ffmpeg scene score above which the picture counts as a new shot
 DRIVE_ID_RE = re.compile(r"(?:/d/|[?&]id=)([A-Za-z0-9_-]{20,})")
 _source_locks: dict[str, threading.Lock] = {}
 _source_locks_guard = threading.Lock()
@@ -1251,6 +1253,21 @@ def drive_file_id(url: str) -> str:
     if not match:
         raise HTTPException(400, "That doesn't look like a Google Drive file link.")
     return match.group(1)
+
+
+def source_ref(url: str) -> tuple[str, str]:
+    """(cache name, download address) for a share link: Google Drive, or Dropbox. The address is built
+    here from the link's own parts, so this service only ever fetches from those two hosts."""
+    parts = urllib.parse.urlsplit(url or "")
+    if parts.scheme == "https" and parts.hostname in ("www.dropbox.com", "dropbox.com"):
+        # dl=1 makes Dropbox send the file itself instead of its preview page; rlkey must stay. Its
+        # download host answers with the file directly, where www redirects to a per-file host first.
+        query = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query) if k != "dl"] + [("dl", "1")]
+        return ("dbx-" + hashlib.sha1(parts.path.encode()).hexdigest()[:24],
+                urllib.parse.urlunsplit(("https", "dl.dropboxusercontent.com", parts.path,
+                                         urllib.parse.urlencode(query), "")))
+    file_id = drive_file_id(url)
+    return file_id, f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
 
 
 def make_room(cache: Path, needed: int, file_id: str) -> None:
@@ -1269,6 +1286,7 @@ def make_room(cache: Path, needed: int, file_id: str) -> None:
             if (lock and lock.locked()) or now - mtime < SOURCE_IN_USE_SECONDS:
                 continue
             f.unlink(missing_ok=True)
+            f.with_suffix(".json").unlink(missing_ok=True)  # its saved transcript
             total -= size
             print(f"[clips] dropped cached source {f.name} ({size // (1024 * 1024)} MB) to make room", flush=True)
         if total + needed > CLIP_CACHE_MAX_BYTES:
@@ -1276,15 +1294,15 @@ def make_room(cache: Path, needed: int, file_id: str) -> None:
         _cache_reserved[file_id] = needed
 
 
-def _download_drive(file_id: str, dest: Path) -> None:
-    url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+def _download_drive(file_id: str, dest: Path, url: Optional[str] = None) -> None:
+    url = url or f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
     tmp = dest.with_suffix(".part")
     deadline = time.monotonic() + DRIVE_DOWNLOAD_DEADLINE_S
     too_big = f"That video is over {MAX_SOURCE_BYTES // (1024 * 1024)} MB."
     try:
         with urllib.request.urlopen(url, timeout=60) as resp:
             if "text/html" in (resp.headers.get("Content-Type") or ""):
-                raise HTTPException(400, "Google Drive didn't send the video. Share it as "
+                raise HTTPException(400, "The link didn't send the video. Share it as "
                                          "\"Anyone with the link\" and try again.")
             expected = int(resp.headers.get("Content-Length") or MAX_SOURCE_BYTES)
             if expected > MAX_SOURCE_BYTES:
@@ -1297,7 +1315,7 @@ def _download_drive(file_id: str, dest: Path) -> None:
                     if size > MAX_SOURCE_BYTES:
                         raise HTTPException(400, too_big)
                     if time.monotonic() > deadline:
-                        raise HTTPException(504, "Google Drive took too long to send the video.")
+                        raise HTTPException(504, "The link took too long to send the video.")
                     out.write(chunk)
         # Checked before it joins the cache, so a video that will be refused doesn't take up memory.
         duration = probe_duration(tmp)
@@ -1307,7 +1325,7 @@ def _download_drive(file_id: str, dest: Path) -> None:
             raise HTTPException(400, f"That video is over {int(MAX_SOURCE_MINUTES)} minutes.")
         tmp.rename(dest)
     except urllib.error.HTTPError as exc:
-        raise HTTPException(400, f"Google Drive refused the download ({exc.code}). "
+        raise HTTPException(400, f"The download was refused ({exc.code}). "
                                  "Check the link is shared as \"Anyone with the link\".") from exc
     finally:
         tmp.unlink(missing_ok=True)
@@ -1316,8 +1334,8 @@ def _download_drive(file_id: str, dest: Path) -> None:
 
 
 def source_video(drive_url: str) -> Path:
-    """The Drive video on local disk, downloaded once per instance and reused for every clip."""
-    file_id = drive_file_id(drive_url)
+    """The Drive or Dropbox video on local disk, downloaded once per instance and reused for every clip."""
+    file_id, address = source_ref(drive_url)
     with _source_locks_guard:
         lock = _source_locks.setdefault(file_id, threading.Lock())
     with lock:
@@ -1326,15 +1344,17 @@ def source_video(drive_url: str) -> Path:
         if path.exists():
             os.utime(path)  # marks it in use, and most recently used, for make_room
         else:
-            _download_drive(file_id, path)
+            _download_drive(file_id, path, address)
         return path
 
 
 _extra_whisper_models: dict[str, object] = {}
 
 
-def transcribe_segments(path: Path, language: Optional[str] = None, model_name: Optional[str] = None) -> list[dict]:
-    """Sentence-ish segments with start/end times for a long recording."""
+def transcribe_segments(path: Path, language: Optional[str] = None, model_name: Optional[str] = None,
+                        words: bool = False) -> list[dict]:
+    """Sentence-ish segments with start/end times for a long recording; with `words`, each segment
+    also carries its words as [word, start, end]."""
     from faster_whisper import WhisperModel
     global _whisper_model
     with _whisper_lock:
@@ -1346,13 +1366,23 @@ def transcribe_segments(path: Path, language: Optional[str] = None, model_name: 
             if _whisper_model is None:
                 _whisper_model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
             model = _whisper_model
-        segments, _ = model.transcribe(str(path), beam_size=1, vad_filter=True, language=language)
-        return [{"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip()}
+        segments, _ = model.transcribe(str(path), beam_size=1, vad_filter=True, language=language,
+                                       word_timestamps=words)
+        return [{"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip(),
+                 **({"words": [[w.word.strip(), round(w.start, 2), round(w.end, 2)]
+                               for w in (s.words or []) if w.word.strip()]} if words else {})}
                 for s in segments if s.text.strip()]
 
 
 class ClipSourceRequest(BaseModel):
     driveUrl: str
+    # Where to carry on from, in seconds. With it, one call transcribes one piece and answers with
+    # `next`; without it (the app before pieces) the whole video is done in this one call.
+    from_: Optional[float] = Field(None, alias="from", ge=0)
+
+
+# One piece of a long recording fits well inside Cloud Run's 900 s request limit.
+TRANSCRIBE_PIECE_SECONDS = float(os.environ.get("TRANSCRIBE_PIECE_SECONDS", "1200"))
 
 
 class ClipRenderRequest(BaseModel):
@@ -1363,6 +1393,17 @@ class ClipRenderRequest(BaseModel):
     captions: bool = True
 
 
+def saved_words(src: Path, start: float, end: float) -> Optional[list[tuple[str, float, float]]]:
+    """The words spoken in [start, end) from the saved transcript, timed from the clip's start. None when
+    this instance has no saved transcript for the source."""
+    saved = src.with_suffix(".json")
+    if not saved.exists():
+        return None
+    return [(w, max(0.0, s - start), min(e, end) - start)
+            for seg in json.loads(saved.read_text(encoding="utf-8"))["segments"]
+            for w, s, e in seg.get("words", []) if start <= s < end]
+
+
 @app.post("/clips/transcribe")
 def clips_transcribe(req: ClipSourceRequest) -> dict:
     src = source_video(req.driveUrl)
@@ -1371,12 +1412,28 @@ def clips_transcribe(req: ClipSourceRequest) -> dict:
         raise HTTPException(400, "That file isn't a video we can read.")
     if duration > MAX_SOURCE_MINUTES * 60:
         raise HTTPException(400, f"That video is over {int(MAX_SOURCE_MINUTES)} minutes.")
-    with tempfile.TemporaryDirectory(prefix="clipsrc-") as tmp:
-        audio = Path(tmp) / "audio.wav"
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000",
-                        str(audio)], check=True, capture_output=True, timeout=600)
-        segments = transcribe_segments(audio)
-    return {"duration": round(duration, 2), "segments": segments}
+    # Saved beside the source after every piece: a retry carries on from the last finished piece, and
+    # each clip's captions need no second listen.
+    saved = src.with_suffix(".json")
+    done = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {"segments": [], "until": 0.0}
+    start = req.from_ or 0.0
+    while done["until"] < duration and (req.from_ is None or done["until"] <= start):
+        at = done["until"]
+        with tempfile.TemporaryDirectory(prefix="clipsrc-") as tmp:
+            audio = Path(tmp) / "audio.wav"
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{at:.2f}", "-t",
+                            f"{TRANSCRIBE_PIECE_SECONDS:.2f}", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000",
+                            str(audio)], check=True, capture_output=True, timeout=600)
+            # shortcut: a sentence that crosses a piece's edge is split in two there; overlap the pieces if it shows.
+            for seg in transcribe_segments(audio, words=True):
+                done["segments"].append({
+                    "start": round(seg["start"] + at, 2), "end": round(seg["end"] + at, 2), "text": seg["text"],
+                    "words": [[w, round(s + at, 2), round(e + at, 2)] for w, s, e in seg["words"]]})
+        done["until"] = min(duration, at + TRANSCRIBE_PIECE_SECONDS)
+        saved.write_text(json.dumps(done), encoding="utf-8")
+    return {"duration": round(duration, 2), "next": done["until"] if done["until"] < duration else None,
+            "segments": [{k: v for k, v in seg.items() if k != "words"}
+                         for seg in done["segments"] if seg["start"] >= start]}
 
 
 def probe_size(path: Path) -> tuple[int, int]:
@@ -1387,52 +1444,93 @@ def probe_size(path: Path) -> tuple[int, int]:
     return width, height
 
 
-def face_center_x(clip: Path, duration: float, samples: int = 8) -> Optional[float]:
-    """Where the speaker's face sits across the clip, as a 0-1 fraction of the width (median of a
-    few sampled frames). None when OpenCV isn't installed or no face is found."""
+def shot_center(spans: list[tuple[float, float]], window: float) -> Optional[float]:
+    """Where to centre one shot's crop, as a 0-1 fraction of the width. `spans` holds, for each sampled
+    frame with faces, their left and right edge; `window` is how wide the 9:16 crop is. None when the
+    faces mostly don't fit one window (wide shot, split screen) or none was found."""
+    fits = sorted((left + right) / 2 for left, right in spans if right - left <= window)
+    return fits[len(fits) // 2] if len(fits) * 2 > len(spans) else None
+
+
+def clip_shots(src: Path, start: float, end: float) -> list[tuple[float, Optional[float]]]:
+    """The clip's shots as (starts at, crop centre from shot_center), timed from the clip's start."""
     try:
         import cv2
     except ImportError:
-        return None
+        return [(0.0, 0.5)]
     cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-    centers = []
-    with tempfile.TemporaryDirectory(prefix="faces-") as tmp:
-        for i in range(samples):
-            frame = Path(tmp) / f"f{i}.jpg"
-            t = duration * (i + 0.5) / samples
-            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{t:.2f}", "-i", str(clip),
-                            "-frames:v", "1", "-vf", "scale=640:-2", str(frame)], capture_output=True, timeout=60)
+    with tempfile.TemporaryDirectory(prefix="shots-") as tmp:
+        # One pass: the times the picture cuts (printed), and two small frames a second to find faces in.
+        found = subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-to", f"{end:.2f}", "-i", str(src),
+             "-filter_complex", f"[0:v]scale=640:-2,split[a][b];[a]select='gt(scene,{SHOT_CUT_SCORE})',"
+             "metadata=print:file=-[cuts];[b]fps=2[frames]",
+             "-map", "[cuts]", "-f", "null", "-", "-map", "[frames]", f"{tmp}/%05d.jpg"],
+            capture_output=True, text=True, timeout=600)
+        cuts = [0.0]
+        for at in re.findall(r"pts_time:([\d.]+)", found.stdout):
+            if float(at) - cuts[-1] >= 0.5:
+                cuts.append(float(at))
+        spans: list[list[tuple[float, float]]] = [[] for _ in cuts]
+        window = 1.0
+        for k, frame in enumerate(sorted(Path(tmp).glob("*.jpg"))):
             img = cv2.imread(str(frame))
             if img is None:
                 continue
+            height, width = img.shape[:2]
+            window = min(1.0, height * 9 / 16 / width)
             faces = cascade.detectMultiScale(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), 1.1, 5, minSize=(40, 40))
             if len(faces):
-                x, _, w, _ = max(faces, key=lambda f: f[2] * f[3])
-                centers.append((x + w / 2) / img.shape[1])
-    if not centers:
-        return None
-    centers.sort()
-    return centers[len(centers) // 2]
+                shot = sum(cut <= k / 2 for cut in cuts) - 1
+                spans[shot].append((min(x for x, _, _, _ in faces) / width,
+                                    max(x + w for x, _, w, _ in faces) / width))
+    return [(cut, shot_center(seen, window)) for cut, seen in zip(cuts, spans)]
 
 
-def vertical_crop(src_w: int, src_h: int, center_x: Optional[float]) -> tuple[int, int, int, int]:
-    """(w, h, x, y) of the largest 9:16 window, centred on the face when known."""
-    w, h = src_w, src_h
-    if src_w / src_h > 9 / 16:
-        w = int(src_h * 9 / 16) // 2 * 2
-    else:
-        h = int(src_w * 16 / 9) // 2 * 2
-    cx = (center_x if center_x is not None else 0.5) * src_w
-    x = int(min(max(cx - w / 2, 0), src_w - w))
-    y = (src_h - h) // 2
-    return w, h, x, y
+def reframe_filter(shots: list[tuple[float, Optional[float]]]) -> str:
+    """ffmpeg filter for a 1080x1920 picture: each shot is cropped around its centre, or, when it has
+    none, shown whole over a blurred copy of itself. Written with ffmpeg's own sizes, so a phone
+    video's rotation is already applied."""
+    ends = [at for at, _ in shots[1:]] + [1e9]
+    during = [f"gte(t,{at:.3f})*lt(t,{until:.3f})" for (at, _), until in zip(shots, ends)]
+    cx = "+".join(f"{c:.4f}*{d}" for (_, c), d in zip(shots, during) if c is not None) or "0.5"
+    crop = (f"crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':x='max(0,min(iw-ow,({cx})*iw-ow/2))',"
+            "scale=1080:1920,setsar=1")
+    whole = "+".join(d for (_, c), d in zip(shots, during) if c is None)
+    if not whole:
+        return crop
+    return (f"split=3[a][b][c];[a]{crop}[crop];"
+            "[b]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=6,scale=1080:1920[bg];"
+            "[c]scale=1080:-2[fg];[bg][fg]overlay=0:(H-h)/2,setsar=1[whole];"
+            f"[crop][whole]overlay=enable='{whole}'")
 
 
-def clip_captions(heard: list[tuple[str, float, float]]) -> list[dict]:
-    """Word captions straight from what was heard; a page ends after each sentence."""
-    return [{"word": word, "startMs": round(start * 1000), "endMs": round(end * 1000),
-             "pageBreakAfter": bool(re.search(r"[.!?]$", word))}
-            for word, start, end in heard]
+def clip_ass(heard: list[tuple[str, float, float]], highlight: str, out: Path, per_page: int = 4) -> Path:
+    """Word captions as an ASS file for a 1080x1920 clip: up to `per_page` white words on a dark box, the
+    word being spoken in the highlight colour; a page ends after each sentence."""
+    pages: list[list[tuple[str, float, float]]] = [[]]
+    for word in heard:
+        pages[-1].append(word)
+        if len(pages[-1]) >= per_page or re.search(r"[.!?]$", word[0]):
+            pages.append([])
+    colour = f"&H{highlight[5:7]}{highlight[3:5]}{highlight[1:3]}&"  # ASS colours are blue-green-red
+    rows = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920", "WrapStyle: 0", "",
+            "[V4+ Styles]",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, Alignment, "
+            "MarginL, MarginR, MarginV, BorderStyle, Outline, Shadow",
+            # BorderStyle 3 is a box behind the text, in the outline colour. Solid black: libass draws one
+            # box per colour run, and see-through boxes show a darker patch where they overlap.
+            "Style: Default,Liberation Sans,76,&H00FFFFFF,&H00000000,&H00000000,-1,2,60,60,460,3,14,0",
+            "", "[Events]", "Format: Layer, Start, End, Style, Text"]
+    for page in pages:
+        clean = [w.replace("\\", "").replace("{", "(").replace("}", ")") for w, _, _ in page]
+        for n, (_, start, end) in enumerate(page):
+            until = page[n + 1][1] if n + 1 < len(page) else end
+            text = " ".join(f"{{\\c{colour}}}{w}{{\\c&HFFFFFF&}}" if k == n else w for k, w in enumerate(clean))
+            if until > start:
+                rows.append(f"Dialogue: 0,{_ass_time(start)},{_ass_time(until)},Default,{text}")
+    out.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return out
 
 
 @app.post("/clips/render")
@@ -1443,50 +1541,33 @@ def clips_render(req: ClipRenderRequest, background: BackgroundTasks) -> Streami
     job_dir = Path(tempfile.mkdtemp(prefix=f"clip-{uuid.uuid4().hex[:8]}-"))
     background.add_task(shutil.rmtree, job_dir, ignore_errors=True)
     try:
-        cut, audio = job_dir / "cut.mp4", job_dir / "audio.wav"
         span = ["-ss", f"{req.start:.2f}", "-to", f"{req.end:.2f}", "-i", str(src)]
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *span, "-an", "-c:v", "libx264",
-                        "-preset", "veryfast", "-crf", "20", str(cut)], check=True, capture_output=True, timeout=600)
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *span, "-vn", "-ac", "2", "-ar", "48000",
-                        str(audio)], check=True, capture_output=True, timeout=300)
-        duration = probe_duration(cut) or (req.end - req.start)
-        src_w, src_h = probe_size(cut)
-        w, h, x, y = vertical_crop(src_w, src_h, face_center_x(cut, duration))
-        vertical = job_dir / "clip.mp4"
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(cut), "-vf",
-                        f"crop={w}:{h}:{x}:{y},scale=1080:1920", "-c:v", "libx264", "-preset", "veryfast",
-                        "-crf", "20", str(vertical)], check=True, capture_output=True, timeout=600)
-        heard = transcribe(audio) if req.captions else None
-        props = {
-            "cuts": [{"id": "clip", "source": vertical.name, "in_seconds": 0, "out_seconds": duration}],
-            "overlays": [],
-            "captions": clip_captions(heard or []),
-            "audio": {"narration": {"src": audio.name, "volume": 1}},
-            "plainBackground": True,
-            "captionFontSize": 76,
-            "captionWordsPerPage": 4,
-            "captionBottomOffset": 460,
-            "themeConfig": {
-                "backgroundColor": "#000000",
-                "surfaceColor": "#000000",
-                "textColor": "#FFFFFF",
-                "captionHighlightColor": CAPTION_COLORS[req.captionStyle],
-                "captionBackgroundColor": "rgba(0, 0, 0, 0.7)",
-            },
-        }
-        if not _render_lock.acquire(timeout=LOCK_WAIT_SECONDS):
-            raise HTTPException(429, "Another video is rendering. Try again in a minute.")
-        try:
-            out = render(props, job_dir, "9:16")
-        finally:
-            _render_lock.release()
+        shots = clip_shots(src, req.start, req.end)
+        vf = reframe_filter(shots)
+        if req.captions:
+            heard = saved_words(src, req.start, req.end)
+            if heard is None:  # no saved transcript on this instance: listen to the clip itself
+                audio = job_dir / "audio.wav"
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *span, "-vn", "-ac", "1", "-ar", "16000",
+                                str(audio)], check=True, capture_output=True, timeout=300)
+                heard = transcribe(audio)
+            if heard:
+                vf += f",ass={clip_ass(heard, CAPTION_COLORS[req.captionStyle], job_dir / 'subs.ass').name}"
+        out = job_dir / "clip.mp4"
+        # One pass: cut, reframe, captions and sound together. No browser render, so no render lock.
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *span, "-vf", vf, "-c:v", "libx264",
+                        "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+                        "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(out)],
+                       check=True, capture_output=True, timeout=600, cwd=job_dir)
     except subprocess.CalledProcessError as exc:
         shutil.rmtree(job_dir, ignore_errors=True)
         raise HTTPException(500, f"Cutting the clip failed: {(exc.stderr or b'')[-300:]!r}") from exc
     except Exception:
         shutil.rmtree(job_dir, ignore_errors=True)
         raise
-    return video_response(out, "clip.mp4")
+    # Each shot's start and framing, so the app can show one frame per shot to check who is on screen.
+    return video_response(out, "clip.mp4", {
+        "X-Clip-Shots": ",".join(f"{at:.2f}:{'whole' if c is None else 'face'}" for at, c in shots)})
 
 
 # ---------------------------------------------------------------------------

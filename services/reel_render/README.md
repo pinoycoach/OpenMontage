@@ -179,14 +179,19 @@ Remotion render on a short reel. Clips and dubs don't get it yet.
 
 ## Clips (long video → short vertical clips)
 
-For the app's Clips tab. The source is a Google Drive file shared as "Anyone with the link".
+For the app's Clips tab. The source is a Google Drive or Dropbox file shared as "Anyone with the link".
 
-- `POST /clips/transcribe {driveUrl}` downloads the video (cached on the instance), transcribes
-  it and returns `{duration, segments: [{start, end, text}]}`. The app picks the moments.
-- `POST /clips/render {driveUrl, start, end, captionStyle}` cuts that span, finds the speaker's
-  face (OpenCV) and crops to 9:16 around it, then adds word-by-word captions from the speech.
+- `POST /clips/transcribe {driveUrl, from}` downloads the video (cached on the instance) and
+  transcribes one piece of it (`TRANSCRIBE_PIECE_SECONDS`, default 1200) starting at `from` seconds.
+  It returns `{duration, segments, next}`; the app calls again with `from: next` until `next` is null,
+  so a long podcast never has to fit in one request. The transcript, with each word's time, is saved
+  beside the cached video after every piece, so a retry carries on from there. Without `from`, the
+  whole video is transcribed in the one call.
+- `POST /clips/render {driveUrl, start, end, captionStyle}` cuts that span, crops each shot
+  to 9:16 around its face (a wide or split-screen shot is shown whole over a blurred copy of itself)
+  and burns in word captions from the saved transcript, in one ffmpeg pass (no browser render). Without a saved transcript on the instance it listens to the clip itself.
 
-Limits: `MAX_SOURCE_MINUTES` (default 90), `MAX_SOURCE_MB` (default 1500), clips up to 90 s, and
+Limits: `MAX_SOURCE_MINUTES` (default 240), `MAX_SOURCE_MB` (default 1500), clips up to 90 s, and
 `DRIVE_DOWNLOAD_DEADLINE_S` (default 600) for one download. A video's length is checked before it
 is cached, so a refused one doesn't stay in memory. The cache is kept under `CLIP_CACHE_MAX_MB`
 (default 2500) by dropping the oldest sources first; a source used in the last 15 minutes is kept,
