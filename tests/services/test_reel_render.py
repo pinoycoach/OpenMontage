@@ -664,6 +664,7 @@ class TestClips:
 
         res = c.post("/clips/render", json={"driveUrl": "x", "start": 1, "end": 3}, headers=h)
         assert res.status_code == 200, res.text[:500]
+        assert res.headers["x-clip-shots"].startswith("0.00:")
         out = tmp_path / "clip.mp4"
         out.write_bytes(res.content)
         assert rr.probe_size(out) == (1080, 1920) and abs(rr.probe_duration(out) - 2.0) < 0.2

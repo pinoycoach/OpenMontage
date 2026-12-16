@@ -1542,7 +1542,8 @@ def clips_render(req: ClipRenderRequest, background: BackgroundTasks) -> Streami
     background.add_task(shutil.rmtree, job_dir, ignore_errors=True)
     try:
         span = ["-ss", f"{req.start:.2f}", "-to", f"{req.end:.2f}", "-i", str(src)]
-        vf = reframe_filter(clip_shots(src, req.start, req.end))
+        shots = clip_shots(src, req.start, req.end)
+        vf = reframe_filter(shots)
         if req.captions:
             heard = saved_words(src, req.start, req.end)
             if heard is None:  # no saved transcript on this instance: listen to the clip itself
@@ -1564,7 +1565,9 @@ def clips_render(req: ClipRenderRequest, background: BackgroundTasks) -> Streami
     except Exception:
         shutil.rmtree(job_dir, ignore_errors=True)
         raise
-    return video_response(out, "clip.mp4")
+    # Each shot's start and framing, so the app can show one frame per shot to check who is on screen.
+    return video_response(out, "clip.mp4", {
+        "X-Clip-Shots": ",".join(f"{at:.2f}:{'whole' if c is None else 'face'}" for at, c in shots)})
 
 
 # ---------------------------------------------------------------------------
