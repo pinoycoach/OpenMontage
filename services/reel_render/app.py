@@ -1259,10 +1259,12 @@ def source_ref(url: str) -> tuple[str, str]:
     here from the link's own parts, so this service only ever fetches from those two hosts."""
     parts = urllib.parse.urlsplit(url or "")
     if parts.scheme == "https" and parts.hostname in ("www.dropbox.com", "dropbox.com"):
-        # dl=1 makes Dropbox send the file itself instead of its preview page; rlkey must stay.
+        # dl=1 makes Dropbox send the file itself instead of its preview page; rlkey must stay. Its
+        # download host answers with the file directly, where www redirects to a per-file host first.
         query = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query) if k != "dl"] + [("dl", "1")]
         return ("dbx-" + hashlib.sha1(parts.path.encode()).hexdigest()[:24],
-                urllib.parse.urlunsplit(("https", "www.dropbox.com", parts.path, urllib.parse.urlencode(query), "")))
+                urllib.parse.urlunsplit(("https", "dl.dropboxusercontent.com", parts.path,
+                                         urllib.parse.urlencode(query), "")))
     file_id = drive_file_id(url)
     return file_id, f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
 

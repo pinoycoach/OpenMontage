@@ -652,7 +652,7 @@ class TestClips:
 
     def test_source_ref_takes_drive_and_dropbox_only(self):
         name, address = rr.source_ref("https://www.dropbox.com/scl/fi/abc123/pod.mp4?rlkey=k9&st=x&dl=0")
-        assert name.startswith("dbx-") and address == "https://www.dropbox.com/scl/fi/abc123/pod.mp4?rlkey=k9&st=x&dl=1"
+        assert name.startswith("dbx-") and address == "https://dl.dropboxusercontent.com/scl/fi/abc123/pod.mp4?rlkey=k9&st=x&dl=1"
         assert rr.source_ref("https://www.dropbox.com/scl/fi/abc123/pod.mp4?rlkey=k9&dl=1")[0] == name
         fid = "1AbCdEfGhIjKlMnOpQrStUvWxYz012345"
         assert rr.source_ref(f"https://drive.google.com/file/d/{fid}/view")[0] == fid
