@@ -1269,6 +1269,7 @@ def make_room(cache: Path, needed: int, file_id: str) -> None:
             if (lock and lock.locked()) or now - mtime < SOURCE_IN_USE_SECONDS:
                 continue
             f.unlink(missing_ok=True)
+            f.with_suffix(".json").unlink(missing_ok=True)  # its saved transcript
             total -= size
             print(f"[clips] dropped cached source {f.name} ({size // (1024 * 1024)} MB) to make room", flush=True)
         if total + needed > CLIP_CACHE_MAX_BYTES:
@@ -1333,8 +1334,10 @@ def source_video(drive_url: str) -> Path:
 _extra_whisper_models: dict[str, object] = {}
 
 
-def transcribe_segments(path: Path, language: Optional[str] = None, model_name: Optional[str] = None) -> list[dict]:
-    """Sentence-ish segments with start/end times for a long recording."""
+def transcribe_segments(path: Path, language: Optional[str] = None, model_name: Optional[str] = None,
+                        words: bool = False) -> list[dict]:
+    """Sentence-ish segments with start/end times for a long recording; with `words`, each segment
+    also carries its words as [word, start, end]."""
     from faster_whisper import WhisperModel
     global _whisper_model
     with _whisper_lock:
@@ -1346,8 +1349,11 @@ def transcribe_segments(path: Path, language: Optional[str] = None, model_name: 
             if _whisper_model is None:
                 _whisper_model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
             model = _whisper_model
-        segments, _ = model.transcribe(str(path), beam_size=1, vad_filter=True, language=language)
-        return [{"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip()}
+        segments, _ = model.transcribe(str(path), beam_size=1, vad_filter=True, language=language,
+                                       word_timestamps=words)
+        return [{"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip(),
+                 **({"words": [[w.word.strip(), round(w.start, 2), round(w.end, 2)]
+                               for w in (s.words or []) if w.word.strip()]} if words else {})}
                 for s in segments if s.text.strip()]
 
 
@@ -1363,9 +1369,28 @@ class ClipRenderRequest(BaseModel):
     captions: bool = True
 
 
+def _without_words(transcript: dict) -> dict:
+    """The transcript as the app gets it: the word times stay on this service."""
+    return {**transcript, "segments": [{k: v for k, v in s.items() if k != "words"} for s in transcript["segments"]]}
+
+
+def saved_words(src: Path, start: float, end: float) -> Optional[list[tuple[str, float, float]]]:
+    """The words spoken in [start, end) from the saved transcript, timed from the clip's start. None when
+    this instance has no saved transcript for the source."""
+    saved = src.with_suffix(".json")
+    if not saved.exists():
+        return None
+    return [(w, max(0.0, s - start), min(e, end) - start)
+            for seg in json.loads(saved.read_text(encoding="utf-8"))["segments"]
+            for w, s, e in seg.get("words", []) if start <= s < end]
+
+
 @app.post("/clips/transcribe")
 def clips_transcribe(req: ClipSourceRequest) -> dict:
     src = source_video(req.driveUrl)
+    saved = src.with_suffix(".json")
+    if saved.exists():
+        return _without_words(json.loads(saved.read_text(encoding="utf-8")))
     duration = probe_duration(src)
     if not duration:
         raise HTTPException(400, "That file isn't a video we can read.")
@@ -1375,8 +1400,10 @@ def clips_transcribe(req: ClipSourceRequest) -> dict:
         audio = Path(tmp) / "audio.wav"
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000",
                         str(audio)], check=True, capture_output=True, timeout=600)
-        segments = transcribe_segments(audio)
-    return {"duration": round(duration, 2), "segments": segments}
+        segments = transcribe_segments(audio, words=True)
+    # Saved beside the source: a retry answers at once, and each clip's captions need no second listen.
+    saved.write_text(json.dumps({"duration": round(duration, 2), "segments": segments}), encoding="utf-8")
+    return _without_words(json.loads(saved.read_text(encoding="utf-8")))
 
 
 def probe_size(path: Path) -> tuple[int, int]:
@@ -1387,7 +1414,7 @@ def probe_size(path: Path) -> tuple[int, int]:
     return width, height
 
 
-def face_center_x(clip: Path, duration: float, samples: int = 8) -> Optional[float]:
+def face_center_x(clip: Path, duration: float, samples: int = 8, offset: float = 0.0) -> Optional[float]:
     """Where the speaker's face sits across the clip, as a 0-1 fraction of the width (median of a
     few sampled frames). None when OpenCV isn't installed or no face is found."""
     try:
@@ -1399,7 +1426,7 @@ def face_center_x(clip: Path, duration: float, samples: int = 8) -> Optional[flo
     with tempfile.TemporaryDirectory(prefix="faces-") as tmp:
         for i in range(samples):
             frame = Path(tmp) / f"f{i}.jpg"
-            t = duration * (i + 0.5) / samples
+            t = offset + duration * (i + 0.5) / samples
             subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{t:.2f}", "-i", str(clip),
                             "-frames:v", "1", "-vf", "scale=640:-2", str(frame)], capture_output=True, timeout=60)
             img = cv2.imread(str(frame))
@@ -1415,24 +1442,40 @@ def face_center_x(clip: Path, duration: float, samples: int = 8) -> Optional[flo
     return centers[len(centers) // 2]
 
 
-def vertical_crop(src_w: int, src_h: int, center_x: Optional[float]) -> tuple[int, int, int, int]:
-    """(w, h, x, y) of the largest 9:16 window, centred on the face when known."""
-    w, h = src_w, src_h
-    if src_w / src_h > 9 / 16:
-        w = int(src_h * 9 / 16) // 2 * 2
-    else:
-        h = int(src_w * 16 / 9) // 2 * 2
-    cx = (center_x if center_x is not None else 0.5) * src_w
-    x = int(min(max(cx - w / 2, 0), src_w - w))
-    y = (src_h - h) // 2
-    return w, h, x, y
+def vertical_crop_filter(center_x: Optional[float]) -> str:
+    """ffmpeg filter for the largest 9:16 window, centred on the face when known, as 1080x1920. Written
+    with ffmpeg's own sizes, so a phone video's rotation is already applied."""
+    cx = 0.5 if center_x is None else center_x
+    return (f"crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':x='max(0,min(iw-ow,{cx:.4f}*iw-ow/2))',"
+            "scale=1080:1920,setsar=1")
 
 
-def clip_captions(heard: list[tuple[str, float, float]]) -> list[dict]:
-    """Word captions straight from what was heard; a page ends after each sentence."""
-    return [{"word": word, "startMs": round(start * 1000), "endMs": round(end * 1000),
-             "pageBreakAfter": bool(re.search(r"[.!?]$", word))}
-            for word, start, end in heard]
+def clip_ass(heard: list[tuple[str, float, float]], highlight: str, out: Path, per_page: int = 4) -> Path:
+    """Word captions as an ASS file for a 1080x1920 clip: up to `per_page` white words on a dark box, the
+    word being spoken in the highlight colour; a page ends after each sentence."""
+    pages: list[list[tuple[str, float, float]]] = [[]]
+    for word in heard:
+        pages[-1].append(word)
+        if len(pages[-1]) >= per_page or re.search(r"[.!?]$", word[0]):
+            pages.append([])
+    colour = f"&H{highlight[5:7]}{highlight[3:5]}{highlight[1:3]}&"  # ASS colours are blue-green-red
+    rows = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920", "WrapStyle: 0", "",
+            "[V4+ Styles]",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, Alignment, "
+            "MarginL, MarginR, MarginV, BorderStyle, Outline, Shadow",
+            # BorderStyle 3 is a box behind the text, in the outline colour. Solid black: libass draws one
+            # box per colour run, and see-through boxes show a darker patch where they overlap.
+            "Style: Default,Liberation Sans,76,&H00FFFFFF,&H00000000,&H00000000,-1,2,60,60,460,3,14,0",
+            "", "[Events]", "Format: Layer, Start, End, Style, Text"]
+    for page in pages:
+        clean = [w.replace("\\", "").replace("{", "(").replace("}", ")") for w, _, _ in page]
+        for n, (_, start, end) in enumerate(page):
+            until = page[n + 1][1] if n + 1 < len(page) else end
+            text = " ".join(f"{{\\c{colour}}}{w}{{\\c&HFFFFFF&}}" if k == n else w for k, w in enumerate(clean))
+            if until > start:
+                rows.append(f"Dialogue: 0,{_ass_time(start)},{_ass_time(until)},Default,{text}")
+    out.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return out
 
 
 @app.post("/clips/render")
@@ -1443,43 +1486,23 @@ def clips_render(req: ClipRenderRequest, background: BackgroundTasks) -> Streami
     job_dir = Path(tempfile.mkdtemp(prefix=f"clip-{uuid.uuid4().hex[:8]}-"))
     background.add_task(shutil.rmtree, job_dir, ignore_errors=True)
     try:
-        cut, audio = job_dir / "cut.mp4", job_dir / "audio.wav"
         span = ["-ss", f"{req.start:.2f}", "-to", f"{req.end:.2f}", "-i", str(src)]
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *span, "-an", "-c:v", "libx264",
-                        "-preset", "veryfast", "-crf", "20", str(cut)], check=True, capture_output=True, timeout=600)
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *span, "-vn", "-ac", "2", "-ar", "48000",
-                        str(audio)], check=True, capture_output=True, timeout=300)
-        duration = probe_duration(cut) or (req.end - req.start)
-        src_w, src_h = probe_size(cut)
-        w, h, x, y = vertical_crop(src_w, src_h, face_center_x(cut, duration))
-        vertical = job_dir / "clip.mp4"
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(cut), "-vf",
-                        f"crop={w}:{h}:{x}:{y},scale=1080:1920", "-c:v", "libx264", "-preset", "veryfast",
-                        "-crf", "20", str(vertical)], check=True, capture_output=True, timeout=600)
-        heard = transcribe(audio) if req.captions else None
-        props = {
-            "cuts": [{"id": "clip", "source": vertical.name, "in_seconds": 0, "out_seconds": duration}],
-            "overlays": [],
-            "captions": clip_captions(heard or []),
-            "audio": {"narration": {"src": audio.name, "volume": 1}},
-            "plainBackground": True,
-            "captionFontSize": 76,
-            "captionWordsPerPage": 4,
-            "captionBottomOffset": 460,
-            "themeConfig": {
-                "backgroundColor": "#000000",
-                "surfaceColor": "#000000",
-                "textColor": "#FFFFFF",
-                "captionHighlightColor": CAPTION_COLORS[req.captionStyle],
-                "captionBackgroundColor": "rgba(0, 0, 0, 0.7)",
-            },
-        }
-        if not _render_lock.acquire(timeout=LOCK_WAIT_SECONDS):
-            raise HTTPException(429, "Another video is rendering. Try again in a minute.")
-        try:
-            out = render(props, job_dir, "9:16")
-        finally:
-            _render_lock.release()
+        vf = vertical_crop_filter(face_center_x(src, req.end - req.start, offset=req.start))
+        if req.captions:
+            heard = saved_words(src, req.start, req.end)
+            if heard is None:  # no saved transcript on this instance: listen to the clip itself
+                audio = job_dir / "audio.wav"
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *span, "-vn", "-ac", "1", "-ar", "16000",
+                                str(audio)], check=True, capture_output=True, timeout=300)
+                heard = transcribe(audio)
+            if heard:
+                vf += f",ass={clip_ass(heard, CAPTION_COLORS[req.captionStyle], job_dir / 'subs.ass').name}"
+        out = job_dir / "clip.mp4"
+        # One pass: cut, reframe, captions and sound together. No browser render, so no render lock.
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *span, "-vf", vf, "-c:v", "libx264",
+                        "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+                        "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(out)],
+                       check=True, capture_output=True, timeout=600, cwd=job_dir)
     except subprocess.CalledProcessError as exc:
         shutil.rmtree(job_dir, ignore_errors=True)
         raise HTTPException(500, f"Cutting the clip failed: {(exc.stderr or b'')[-300:]!r}") from exc

@@ -182,9 +182,11 @@ Remotion render on a short reel. Clips and dubs don't get it yet.
 For the app's Clips tab. The source is a Google Drive file shared as "Anyone with the link".
 
 - `POST /clips/transcribe {driveUrl}` downloads the video (cached on the instance), transcribes
-  it and returns `{duration, segments: [{start, end, text}]}`. The app picks the moments.
+  it once and returns `{duration, segments}`. The transcript, with each word's time, is saved beside
+  the cached video, so a retry answers at once.
 - `POST /clips/render {driveUrl, start, end, captionStyle}` cuts that span, finds the speaker's
-  face (OpenCV) and crops to 9:16 around it, then adds word-by-word captions from the speech.
+  face, crops to 9:16 around it and burns in word captions from the saved transcript, in one ffmpeg
+  pass (no browser render). Without a saved transcript on the instance it listens to the clip itself.
 
 Limits: `MAX_SOURCE_MINUTES` (default 90), `MAX_SOURCE_MB` (default 1500), clips up to 90 s, and
 `DRIVE_DOWNLOAD_DEADLINE_S` (default 600) for one download. A video's length is checked before it

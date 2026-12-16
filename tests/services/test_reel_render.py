@@ -606,16 +606,49 @@ class TestClips:
         with pytest.raises(HTTPException):
             rr.drive_file_id("https://youtube.com/watch?v=abc")
 
-    def test_vertical_crop_follows_face(self):
-        assert rr.vertical_crop(1920, 1080, None) == (606, 1080, 657, 0)       # centre
-        assert rr.vertical_crop(1920, 1080, 0.15) == (606, 1080, 0, 0)        # face at far left: clamp
-        assert rr.vertical_crop(1920, 1080, 0.75) == (606, 1080, 1137, 0)
-        assert rr.vertical_crop(1080, 1920, 0.5) == (1080, 1920, 0, 0)        # already vertical
+    def test_vertical_crop_filter_follows_face(self):
+        assert "0.5000*iw" in rr.vertical_crop_filter(None)                    # centre
+        assert "0.1500*iw" in rr.vertical_crop_filter(0.15) and "max(0,min(iw-ow," in rr.vertical_crop_filter(0.15)
 
-    def test_clip_captions_break_after_sentences(self):
-        caps = rr.clip_captions([("Hello", 0.0, 0.4), ("there.", 0.4, 0.9), ("Next", 1.2, 1.5)])
-        assert [c["pageBreakAfter"] for c in caps] == [False, True, False]
-        assert caps[1]["startMs"] == 400 and caps[1]["endMs"] == 900
+    def test_clip_ass_pages_and_highlight(self, tmp_path: Path):
+        heard = [("Hello", 0.0, 0.4), ("there.", 0.4, 0.9), ("Next", 1.2, 1.5)]
+        events = [r for r in rr.clip_ass(heard, "#FDE047", tmp_path / "s.ass").read_text().splitlines()
+                  if r.startswith("Dialogue")]
+        assert len(events) == 3
+        assert events[0].endswith(r"{\c&H47E0FD&}Hello{\c&HFFFFFF&} there.")   # the spoken word, in yellow
+        assert "Next" not in events[1] and "Hello" not in events[2]             # a page ends after a sentence
+        assert "0:00:00.00,0:00:00.40" in events[0]                             # until the next word starts
+
+    def test_transcript_is_saved_and_clip_renders_in_one_pass(self, tmp_path: Path, monkeypatch):
+        import subprocess
+        src = tmp_path / "abc.video"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=s=640x360:d=4",
+                        "-f", "lavfi", "-i", "sine=duration=4", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-shortest", "-f", "mp4", str(src)], check=True)
+        monkeypatch.setattr(rr, "RENDER_TOKEN", "secret")
+        monkeypatch.setattr(rr, "source_video", lambda url: src)
+        calls = []
+
+        def fake_segments(path, language=None, model_name=None, words=False):
+            calls.append(words)
+            return [{"start": 1.0, "end": 3.0, "text": "Hello there.",
+                     "words": [["Hello", 1.0, 1.5], ["there.", 1.5, 2.5]]}]
+
+        monkeypatch.setattr(rr, "transcribe_segments", fake_segments)
+        monkeypatch.setattr(rr, "transcribe", lambda path: pytest.fail("the saved words should be used"))
+        c, h = TestClient(rr.app), {"Authorization": "Bearer secret"}
+        first = c.post("/clips/transcribe", json={"driveUrl": "x"}, headers=h).json()
+        again = c.post("/clips/transcribe", json={"driveUrl": "x"}, headers=h).json()
+        assert first == again and calls == [True]                               # the second answer is the saved one
+        assert first["segments"] == [{"start": 1.0, "end": 3.0, "text": "Hello there."}]
+        # Timed from the clip's start; a word still being spoken at the cut ends with the clip.
+        assert rr.saved_words(src, 1.0, 2.0) == [("Hello", 0.0, 0.5), ("there.", 0.5, 1.0)]
+
+        res = c.post("/clips/render", json={"driveUrl": "x", "start": 1, "end": 3}, headers=h)
+        assert res.status_code == 200, res.text[:500]
+        out = tmp_path / "clip.mp4"
+        out.write_bytes(res.content)
+        assert rr.probe_size(out) == (1080, 1920) and abs(rr.probe_duration(out) - 2.0) < 0.2
 
     def test_render_rejects_bad_spans(self, monkeypatch):
         monkeypatch.setattr(rr, "RENDER_TOKEN", "secret")
