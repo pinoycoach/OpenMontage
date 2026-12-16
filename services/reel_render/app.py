@@ -1239,6 +1239,7 @@ DRIVE_DOWNLOAD_DEADLINE_S = float(os.environ.get("DRIVE_DOWNLOAD_DEADLINE_S", "6
 # A source handed out this recently may still be read by its request (Cloud Run ends requests at 900 s).
 SOURCE_IN_USE_SECONDS = 900
 MAX_CLIP_SECONDS = 90
+SHOT_CUT_SCORE = 0.3  # ffmpeg scene score above which the picture counts as a new shot
 DRIVE_ID_RE = re.compile(r"(?:/d/|[?&]id=)([A-Za-z0-9_-]{20,})")
 _source_locks: dict[str, threading.Lock] = {}
 _source_locks_guard = threading.Lock()
@@ -1443,40 +1444,65 @@ def probe_size(path: Path) -> tuple[int, int]:
     return width, height
 
 
-def face_center_x(clip: Path, duration: float, samples: int = 8, offset: float = 0.0) -> Optional[float]:
-    """Where the speaker's face sits across the clip, as a 0-1 fraction of the width (median of a
-    few sampled frames). None when OpenCV isn't installed or no face is found."""
+def shot_center(spans: list[tuple[float, float]], window: float) -> Optional[float]:
+    """Where to centre one shot's crop, as a 0-1 fraction of the width. `spans` holds, for each sampled
+    frame with faces, their left and right edge; `window` is how wide the 9:16 crop is. None when the
+    faces mostly don't fit one window (wide shot, split screen) or none was found."""
+    fits = sorted((left + right) / 2 for left, right in spans if right - left <= window)
+    return fits[len(fits) // 2] if len(fits) * 2 > len(spans) else None
+
+
+def clip_shots(src: Path, start: float, end: float) -> list[tuple[float, Optional[float]]]:
+    """The clip's shots as (starts at, crop centre from shot_center), timed from the clip's start."""
     try:
         import cv2
     except ImportError:
-        return None
+        return [(0.0, 0.5)]
     cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-    centers = []
-    with tempfile.TemporaryDirectory(prefix="faces-") as tmp:
-        for i in range(samples):
-            frame = Path(tmp) / f"f{i}.jpg"
-            t = offset + duration * (i + 0.5) / samples
-            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{t:.2f}", "-i", str(clip),
-                            "-frames:v", "1", "-vf", "scale=640:-2", str(frame)], capture_output=True, timeout=60)
+    with tempfile.TemporaryDirectory(prefix="shots-") as tmp:
+        # One pass: the times the picture cuts (printed), and two small frames a second to find faces in.
+        found = subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-to", f"{end:.2f}", "-i", str(src),
+             "-filter_complex", f"[0:v]scale=640:-2,split[a][b];[a]select='gt(scene,{SHOT_CUT_SCORE})',"
+             "metadata=print:file=-[cuts];[b]fps=2[frames]",
+             "-map", "[cuts]", "-f", "null", "-", "-map", "[frames]", f"{tmp}/%05d.jpg"],
+            capture_output=True, text=True, timeout=600)
+        cuts = [0.0]
+        for at in re.findall(r"pts_time:([\d.]+)", found.stdout):
+            if float(at) - cuts[-1] >= 0.5:
+                cuts.append(float(at))
+        spans: list[list[tuple[float, float]]] = [[] for _ in cuts]
+        window = 1.0
+        for k, frame in enumerate(sorted(Path(tmp).glob("*.jpg"))):
             img = cv2.imread(str(frame))
             if img is None:
                 continue
+            height, width = img.shape[:2]
+            window = min(1.0, height * 9 / 16 / width)
             faces = cascade.detectMultiScale(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), 1.1, 5, minSize=(40, 40))
             if len(faces):
-                x, _, w, _ = max(faces, key=lambda f: f[2] * f[3])
-                centers.append((x + w / 2) / img.shape[1])
-    if not centers:
-        return None
-    centers.sort()
-    return centers[len(centers) // 2]
+                shot = sum(cut <= k / 2 for cut in cuts) - 1
+                spans[shot].append((min(x for x, _, _, _ in faces) / width,
+                                    max(x + w for x, _, w, _ in faces) / width))
+    return [(cut, shot_center(seen, window)) for cut, seen in zip(cuts, spans)]
 
 
-def vertical_crop_filter(center_x: Optional[float]) -> str:
-    """ffmpeg filter for the largest 9:16 window, centred on the face when known, as 1080x1920. Written
-    with ffmpeg's own sizes, so a phone video's rotation is already applied."""
-    cx = 0.5 if center_x is None else center_x
-    return (f"crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':x='max(0,min(iw-ow,{cx:.4f}*iw-ow/2))',"
+def reframe_filter(shots: list[tuple[float, Optional[float]]]) -> str:
+    """ffmpeg filter for a 1080x1920 picture: each shot is cropped around its centre, or, when it has
+    none, shown whole over a blurred copy of itself. Written with ffmpeg's own sizes, so a phone
+    video's rotation is already applied."""
+    ends = [at for at, _ in shots[1:]] + [1e9]
+    during = [f"gte(t,{at:.3f})*lt(t,{until:.3f})" for (at, _), until in zip(shots, ends)]
+    cx = "+".join(f"{c:.4f}*{d}" for (_, c), d in zip(shots, during) if c is not None) or "0.5"
+    crop = (f"crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':x='max(0,min(iw-ow,({cx})*iw-ow/2))',"
             "scale=1080:1920,setsar=1")
+    whole = "+".join(d for (_, c), d in zip(shots, during) if c is None)
+    if not whole:
+        return crop
+    return (f"split=3[a][b][c];[a]{crop}[crop];"
+            "[b]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=6,scale=1080:1920[bg];"
+            "[c]scale=1080:-2[fg];[bg][fg]overlay=0:(H-h)/2,setsar=1[whole];"
+            f"[crop][whole]overlay=enable='{whole}'")
 
 
 def clip_ass(heard: list[tuple[str, float, float]], highlight: str, out: Path, per_page: int = 4) -> Path:
@@ -1516,7 +1542,7 @@ def clips_render(req: ClipRenderRequest, background: BackgroundTasks) -> Streami
     background.add_task(shutil.rmtree, job_dir, ignore_errors=True)
     try:
         span = ["-ss", f"{req.start:.2f}", "-to", f"{req.end:.2f}", "-i", str(src)]
-        vf = vertical_crop_filter(face_center_x(src, req.end - req.start, offset=req.start))
+        vf = reframe_filter(clip_shots(src, req.start, req.end))
         if req.captions:
             heard = saved_words(src, req.start, req.end)
             if heard is None:  # no saved transcript on this instance: listen to the clip itself

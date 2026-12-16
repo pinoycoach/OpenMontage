@@ -606,9 +606,27 @@ class TestClips:
         with pytest.raises(HTTPException):
             rr.drive_file_id("https://youtube.com/watch?v=abc")
 
-    def test_vertical_crop_filter_follows_face(self):
-        assert "0.5000*iw" in rr.vertical_crop_filter(None)                    # centre
-        assert "0.1500*iw" in rr.vertical_crop_filter(0.15) and "max(0,min(iw-ow," in rr.vertical_crop_filter(0.15)
+    def test_shot_center_crops_one_face_and_keeps_wide_shots_whole(self):
+        assert rr.shot_center([(0.5, 0.6), (0.52, 0.62), (0.1, 0.9)], 0.316) == pytest.approx(0.57)  # one odd frame
+        assert rr.shot_center([(0.2, 0.8), (0.2, 0.8), (0.5, 0.6)], 0.316) is None   # split screen: faces far apart
+        assert rr.shot_center([], 0.316) is None                                      # no face found
+
+    def test_reframe_filter_crops_per_shot(self):
+        one = rr.reframe_filter([(0.0, 0.15)])
+        assert "0.1500*gte(t,0.000)" in one and "max(0,min(iw-ow," in one and "overlay" not in one
+        mixed = rr.reframe_filter([(0.0, 0.15), (4.5, None), (9.0, 0.7)])
+        assert "0.7000*gte(t,9.000)" in mixed
+        assert mixed.endswith("overlay=enable='gte(t,4.500)*lt(t,9.000)'")            # whole picture for shot 2 only
+
+    def test_clip_shots_finds_the_cut(self, tmp_path: Path):
+        pytest.importorskip("cv2")
+        import subprocess
+        src = tmp_path / "two.mp4"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=red:s=640x360:d=2",
+                        "-f", "lavfi", "-i", "testsrc=s=640x360:d=2", "-filter_complex", "[0][1]concat",
+                        "-pix_fmt", "yuv420p", str(src)], check=True)
+        shots = rr.clip_shots(src, 0.0, 4.0)
+        assert [c for _, c in shots] == [None, None] and shots[1][0] == pytest.approx(2.0, abs=0.1)
 
     def test_clip_ass_pages_and_highlight(self, tmp_path: Path):
         heard = [("Hello", 0.0, 0.4), ("there.", 0.4, 0.9), ("Next", 1.2, 1.5)]

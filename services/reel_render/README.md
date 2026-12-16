@@ -187,9 +187,9 @@ For the app's Clips tab. The source is a Google Drive or Dropbox file shared as 
   so a long podcast never has to fit in one request. The transcript, with each word's time, is saved
   beside the cached video after every piece, so a retry carries on from there. Without `from`, the
   whole video is transcribed in the one call.
-- `POST /clips/render {driveUrl, start, end, captionStyle}` cuts that span, finds the speaker's
-  face, crops to 9:16 around it and burns in word captions from the saved transcript, in one ffmpeg
-  pass (no browser render). Without a saved transcript on the instance it listens to the clip itself.
+- `POST /clips/render {driveUrl, start, end, captionStyle}` cuts that span, crops each shot
+  to 9:16 around its face (a wide or split-screen shot is shown whole over a blurred copy of itself)
+  and burns in word captions from the saved transcript, in one ffmpeg pass (no browser render). Without a saved transcript on the instance it listens to the clip itself.
 
 Limits: `MAX_SOURCE_MINUTES` (default 240), `MAX_SOURCE_MB` (default 1500), clips up to 90 s, and
 `DRIVE_DOWNLOAD_DEADLINE_S` (default 600) for one download. A video's length is checked before it
