@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import binascii
 import concurrent.futures
+import hashlib
 import hmac
 import json
 import math
@@ -1233,7 +1234,7 @@ def render_reel(req: RenderRequest, background: BackgroundTasks) -> StreamingRes
 CLIP_CACHE = Path(os.environ.get("CLIP_CACHE", "/tmp/clip-sources"))
 CLIP_CACHE_MAX_BYTES = int(os.environ.get("CLIP_CACHE_MAX_MB", "2500")) * 1024 * 1024
 MAX_SOURCE_BYTES = int(os.environ.get("MAX_SOURCE_MB", "1500")) * 1024 * 1024
-MAX_SOURCE_MINUTES = float(os.environ.get("MAX_SOURCE_MINUTES", "90"))
+MAX_SOURCE_MINUTES = float(os.environ.get("MAX_SOURCE_MINUTES", "240"))
 DRIVE_DOWNLOAD_DEADLINE_S = float(os.environ.get("DRIVE_DOWNLOAD_DEADLINE_S", "600"))
 # A source handed out this recently may still be read by its request (Cloud Run ends requests at 900 s).
 SOURCE_IN_USE_SECONDS = 900
@@ -1251,6 +1252,19 @@ def drive_file_id(url: str) -> str:
     if not match:
         raise HTTPException(400, "That doesn't look like a Google Drive file link.")
     return match.group(1)
+
+
+def source_ref(url: str) -> tuple[str, str]:
+    """(cache name, download address) for a share link: Google Drive, or Dropbox. The address is built
+    here from the link's own parts, so this service only ever fetches from those two hosts."""
+    parts = urllib.parse.urlsplit(url or "")
+    if parts.scheme == "https" and parts.hostname in ("www.dropbox.com", "dropbox.com"):
+        # dl=1 makes Dropbox send the file itself instead of its preview page; rlkey must stay.
+        query = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query) if k != "dl"] + [("dl", "1")]
+        return ("dbx-" + hashlib.sha1(parts.path.encode()).hexdigest()[:24],
+                urllib.parse.urlunsplit(("https", "www.dropbox.com", parts.path, urllib.parse.urlencode(query), "")))
+    file_id = drive_file_id(url)
+    return file_id, f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
 
 
 def make_room(cache: Path, needed: int, file_id: str) -> None:
@@ -1277,15 +1291,15 @@ def make_room(cache: Path, needed: int, file_id: str) -> None:
         _cache_reserved[file_id] = needed
 
 
-def _download_drive(file_id: str, dest: Path) -> None:
-    url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+def _download_drive(file_id: str, dest: Path, url: Optional[str] = None) -> None:
+    url = url or f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
     tmp = dest.with_suffix(".part")
     deadline = time.monotonic() + DRIVE_DOWNLOAD_DEADLINE_S
     too_big = f"That video is over {MAX_SOURCE_BYTES // (1024 * 1024)} MB."
     try:
         with urllib.request.urlopen(url, timeout=60) as resp:
             if "text/html" in (resp.headers.get("Content-Type") or ""):
-                raise HTTPException(400, "Google Drive didn't send the video. Share it as "
+                raise HTTPException(400, "The link didn't send the video. Share it as "
                                          "\"Anyone with the link\" and try again.")
             expected = int(resp.headers.get("Content-Length") or MAX_SOURCE_BYTES)
             if expected > MAX_SOURCE_BYTES:
@@ -1298,7 +1312,7 @@ def _download_drive(file_id: str, dest: Path) -> None:
                     if size > MAX_SOURCE_BYTES:
                         raise HTTPException(400, too_big)
                     if time.monotonic() > deadline:
-                        raise HTTPException(504, "Google Drive took too long to send the video.")
+                        raise HTTPException(504, "The link took too long to send the video.")
                     out.write(chunk)
         # Checked before it joins the cache, so a video that will be refused doesn't take up memory.
         duration = probe_duration(tmp)
@@ -1308,7 +1322,7 @@ def _download_drive(file_id: str, dest: Path) -> None:
             raise HTTPException(400, f"That video is over {int(MAX_SOURCE_MINUTES)} minutes.")
         tmp.rename(dest)
     except urllib.error.HTTPError as exc:
-        raise HTTPException(400, f"Google Drive refused the download ({exc.code}). "
+        raise HTTPException(400, f"The download was refused ({exc.code}). "
                                  "Check the link is shared as \"Anyone with the link\".") from exc
     finally:
         tmp.unlink(missing_ok=True)
@@ -1317,8 +1331,8 @@ def _download_drive(file_id: str, dest: Path) -> None:
 
 
 def source_video(drive_url: str) -> Path:
-    """The Drive video on local disk, downloaded once per instance and reused for every clip."""
-    file_id = drive_file_id(drive_url)
+    """The Drive or Dropbox video on local disk, downloaded once per instance and reused for every clip."""
+    file_id, address = source_ref(drive_url)
     with _source_locks_guard:
         lock = _source_locks.setdefault(file_id, threading.Lock())
     with lock:
@@ -1327,7 +1341,7 @@ def source_video(drive_url: str) -> Path:
         if path.exists():
             os.utime(path)  # marks it in use, and most recently used, for make_room
         else:
-            _download_drive(file_id, path)
+            _download_drive(file_id, path, address)
         return path
 
 
@@ -1359,6 +1373,13 @@ def transcribe_segments(path: Path, language: Optional[str] = None, model_name: 
 
 class ClipSourceRequest(BaseModel):
     driveUrl: str
+    # Where to carry on from, in seconds. With it, one call transcribes one piece and answers with
+    # `next`; without it (the app before pieces) the whole video is done in this one call.
+    from_: Optional[float] = Field(None, alias="from", ge=0)
+
+
+# One piece of a long recording fits well inside Cloud Run's 900 s request limit.
+TRANSCRIBE_PIECE_SECONDS = float(os.environ.get("TRANSCRIBE_PIECE_SECONDS", "1200"))
 
 
 class ClipRenderRequest(BaseModel):
@@ -1367,11 +1388,6 @@ class ClipRenderRequest(BaseModel):
     end: float = Field(gt=0)
     captionStyle: CaptionStyle = "yellow-pop"
     captions: bool = True
-
-
-def _without_words(transcript: dict) -> dict:
-    """The transcript as the app gets it: the word times stay on this service."""
-    return {**transcript, "segments": [{k: v for k, v in s.items() if k != "words"} for s in transcript["segments"]]}
 
 
 def saved_words(src: Path, start: float, end: float) -> Optional[list[tuple[str, float, float]]]:
@@ -1388,22 +1404,33 @@ def saved_words(src: Path, start: float, end: float) -> Optional[list[tuple[str,
 @app.post("/clips/transcribe")
 def clips_transcribe(req: ClipSourceRequest) -> dict:
     src = source_video(req.driveUrl)
-    saved = src.with_suffix(".json")
-    if saved.exists():
-        return _without_words(json.loads(saved.read_text(encoding="utf-8")))
     duration = probe_duration(src)
     if not duration:
         raise HTTPException(400, "That file isn't a video we can read.")
     if duration > MAX_SOURCE_MINUTES * 60:
         raise HTTPException(400, f"That video is over {int(MAX_SOURCE_MINUTES)} minutes.")
-    with tempfile.TemporaryDirectory(prefix="clipsrc-") as tmp:
-        audio = Path(tmp) / "audio.wav"
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000",
-                        str(audio)], check=True, capture_output=True, timeout=600)
-        segments = transcribe_segments(audio, words=True)
-    # Saved beside the source: a retry answers at once, and each clip's captions need no second listen.
-    saved.write_text(json.dumps({"duration": round(duration, 2), "segments": segments}), encoding="utf-8")
-    return _without_words(json.loads(saved.read_text(encoding="utf-8")))
+    # Saved beside the source after every piece: a retry carries on from the last finished piece, and
+    # each clip's captions need no second listen.
+    saved = src.with_suffix(".json")
+    done = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {"segments": [], "until": 0.0}
+    start = req.from_ or 0.0
+    while done["until"] < duration and (req.from_ is None or done["until"] <= start):
+        at = done["until"]
+        with tempfile.TemporaryDirectory(prefix="clipsrc-") as tmp:
+            audio = Path(tmp) / "audio.wav"
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{at:.2f}", "-t",
+                            f"{TRANSCRIBE_PIECE_SECONDS:.2f}", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000",
+                            str(audio)], check=True, capture_output=True, timeout=600)
+            # shortcut: a sentence that crosses a piece's edge is split in two there; overlap the pieces if it shows.
+            for seg in transcribe_segments(audio, words=True):
+                done["segments"].append({
+                    "start": round(seg["start"] + at, 2), "end": round(seg["end"] + at, 2), "text": seg["text"],
+                    "words": [[w, round(s + at, 2), round(e + at, 2)] for w, s, e in seg["words"]]})
+        done["until"] = min(duration, at + TRANSCRIBE_PIECE_SECONDS)
+        saved.write_text(json.dumps(done), encoding="utf-8")
+    return {"duration": round(duration, 2), "next": done["until"] if done["until"] < duration else None,
+            "segments": [{k: v for k, v in seg.items() if k != "words"}
+                         for seg in done["segments"] if seg["start"] >= start]}
 
 
 def probe_size(path: Path) -> tuple[int, int]:

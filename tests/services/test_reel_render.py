@@ -640,7 +640,7 @@ class TestClips:
         first = c.post("/clips/transcribe", json={"driveUrl": "x"}, headers=h).json()
         again = c.post("/clips/transcribe", json={"driveUrl": "x"}, headers=h).json()
         assert first == again and calls == [True]                               # the second answer is the saved one
-        assert first["segments"] == [{"start": 1.0, "end": 3.0, "text": "Hello there."}]
+        assert first["segments"] == [{"start": 1.0, "end": 3.0, "text": "Hello there."}] and first["next"] is None
         # Timed from the clip's start; a word still being spoken at the cut ends with the clip.
         assert rr.saved_words(src, 1.0, 2.0) == [("Hello", 0.0, 0.5), ("there.", 0.5, 1.0)]
 
@@ -649,6 +649,44 @@ class TestClips:
         out = tmp_path / "clip.mp4"
         out.write_bytes(res.content)
         assert rr.probe_size(out) == (1080, 1920) and abs(rr.probe_duration(out) - 2.0) < 0.2
+
+    def test_source_ref_takes_drive_and_dropbox_only(self):
+        name, address = rr.source_ref("https://www.dropbox.com/scl/fi/abc123/pod.mp4?rlkey=k9&st=x&dl=0")
+        assert name.startswith("dbx-") and address == "https://www.dropbox.com/scl/fi/abc123/pod.mp4?rlkey=k9&st=x&dl=1"
+        assert rr.source_ref("https://www.dropbox.com/scl/fi/abc123/pod.mp4?rlkey=k9&dl=1")[0] == name
+        fid = "1AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+        assert rr.source_ref(f"https://drive.google.com/file/d/{fid}/view")[0] == fid
+        for bad in ("https://evil.example/www.dropbox.com/x.mp4", "http://www.dropbox.com/s/abc/x.mp4"):
+            with pytest.raises(HTTPException):
+                rr.source_ref(bad)
+
+    def test_transcribe_goes_piece_by_piece_and_carries_on(self, tmp_path: Path, monkeypatch):
+        import subprocess
+        src = tmp_path / "long.video"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=160x90:d=5",
+                        "-f", "lavfi", "-i", "sine=duration=5", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-shortest", "-f", "mp4", str(src)], check=True)
+        monkeypatch.setattr(rr, "RENDER_TOKEN", "secret")
+        monkeypatch.setattr(rr, "source_video", lambda url: src)
+        monkeypatch.setattr(rr, "TRANSCRIBE_PIECE_SECONDS", 2.0)
+        heard = []
+
+        def fake_segments(path, language=None, model_name=None, words=False):
+            heard.append(round(rr.probe_duration(path)))
+            return [{"start": 0.5, "end": 1.5, "text": "hi", "words": [["hi", 0.5, 1.5]]}]
+
+        monkeypatch.setattr(rr, "transcribe_segments", fake_segments)
+        c, h = TestClient(rr.app), {"Authorization": "Bearer secret"}
+        ask = lambda body: c.post("/clips/transcribe", json={"driveUrl": "x", **body}, headers=h).json()
+        one = ask({"from": 0})
+        assert one["next"] == 2.0 and [s["start"] for s in one["segments"]] == [0.5]
+        assert ask({"from": 0}) == one and heard == [2]                          # a retry listens to nothing again
+        two = ask({"from": 2.0})
+        assert two["next"] == 4.0 and [s["start"] for s in two["segments"]] == [2.5]   # times are the video's
+        last = ask({"from": 4.0})
+        assert last["next"] is None and heard == [2, 2, 1]
+        assert rr.saved_words(src, 4.0, 5.0) == [("hi", 0.5, 1.0)]
+        assert len(ask({})["segments"]) == 3 and heard == [2, 2, 1]             # no "from": the whole transcript
 
     def test_render_rejects_bad_spans(self, monkeypatch):
         monkeypatch.setattr(rr, "RENDER_TOKEN", "secret")
@@ -1105,7 +1143,7 @@ class TestSourceCache:
         assert busy.exists() and sorted(f.name for f in cache.iterdir()) == [busy.name]
 
     def test_too_long_source_is_not_cached(self, cache: Path, monkeypatch):
-        monkeypatch.setattr(rr, "probe_duration", lambda p: 100 * 60.0)
+        monkeypatch.setattr(rr, "probe_duration", lambda p: (rr.MAX_SOURCE_MINUTES + 10) * 60.0)
         self._drive(monkeypatch, b"n" * 3000)
         with pytest.raises(HTTPException) as exc:
             rr.source_video(f"https://drive.google.com/file/d/{self.NEW}/view")
