@@ -702,6 +702,7 @@ class TestClips:
         assert ask({"from": 0}) == one and heard == [2]                          # a retry listens to nothing again
         two = ask({"from": 2.0})
         assert two["next"] == 4.0 and [s["start"] for s in two["segments"]] == [2.5]   # times are the video's
+        assert rr.saved_words(src, 4.0, 5.0) is None     # not heard that far yet: the clip is listened to itself
         last = ask({"from": 4.0})
         assert last["next"] is None and heard == [2, 2, 1]
         assert rr.saved_words(src, 4.0, 5.0) == [("hi", 0.5, 1.0)]

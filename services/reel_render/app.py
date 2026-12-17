@@ -1395,12 +1395,16 @@ class ClipRenderRequest(BaseModel):
 
 def saved_words(src: Path, start: float, end: float) -> Optional[list[tuple[str, float, float]]]:
     """The words spoken in [start, end) from the saved transcript, timed from the clip's start. None when
-    this instance has no saved transcript for the source."""
+    this instance's saved transcript doesn't reach that far (each instance keeps its own, and a video
+    heard piece by piece can be spread over several)."""
     saved = src.with_suffix(".json")
     if not saved.exists():
         return None
+    done = json.loads(saved.read_text(encoding="utf-8"))
+    if done["until"] < end:
+        return None
     return [(w, max(0.0, s - start), min(e, end) - start)
-            for seg in json.loads(saved.read_text(encoding="utf-8"))["segments"]
+            for seg in done["segments"]
             for w, s, e in seg.get("words", []) if start <= s < end]
 
 
