@@ -1420,10 +1420,10 @@ class TestCardClip:
                            x=340, y=700, w=400, h=600, sx=0, sy=0, sw=640, sh=960)
         return card, spec
 
-    def _pixel(self, video: Path, t: float, x: int, y: int) -> tuple:
+    def _pixel(self, video: Path, t: float, x: int, y: int, size: int = 1) -> tuple:
         import subprocess
         raw = subprocess.run(["ffmpeg", "-loglevel", "error", "-ss", f"{t}", "-i", str(video), "-frames:v", "1",
-                              "-vf", f"crop=1:1:{x}:{y},format=rgb24", "-f", "rawvideo", "-"],
+                              "-vf", f"crop={size}:{size}:{x}:{y},format=rgb24", "-f", "rawvideo", "-"],
                              capture_output=True, check=True).stdout
         return tuple(raw)
 
@@ -1434,8 +1434,10 @@ class TestCardClip:
         cream = self._pixel(out, 0.5, 50, 50)
         assert all(abs(a - b) < 8 for a, b in zip(cream, (0xF3, 0xEE, 0xE3)))  # the paper outside the box
         assert self._pixel(out, 0.5, 345, 705) == self._pixel(out, 1.5, 345, 705)  # torn edge: still paper
-        inside = [self._pixel(out, t, 540, 1000) for t in (0.2, 1.2)]
-        assert inside[0] != inside[1]  # the clip moves inside the frame
+        # A whole patch, and a big change: one pixel of the test pattern sits on a still colour bar, and
+        # passed or failed by encoder noise alone (it failed on Debian's ffmpeg and blocked every deploy).
+        inside = [self._pixel(out, t, 360, 720, size=360) for t in (0.2, 1.2)]
+        assert sum(abs(a - b) > 40 for a, b in zip(*inside)) > 500  # the clip moves inside the frame
 
     def test_a_long_clip_loops_on_its_first_part_at_its_own_speed(self, tmp_path: Path):
         import subprocess
